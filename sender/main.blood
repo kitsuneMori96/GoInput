@@ -7,11 +7,12 @@
 /// delta is forwarded; while it is on the MSI screen nothing is swallowed and only heartbeats run.
 namespace sender
 
-/// Fallback connection candidates used when no `--addr` / GOINPUT_ADDR is given. Before these,
-/// the sender remembers its last good address and asks the LAN by UDP broadcast discovery, so a
-/// changed Go IP is found automatically; these fixed addresses only cover networks where
-/// broadcast discovery cannot work (different subnet, UDP blocked, Tailscale only).
-pub const DEFAULT_ADDR: str = "192.168.144.137:34567,100.78.178.26:34567"
+/// Fixed fallback connection candidates (`host:port[,host:port...]`). Empty by default: the
+/// sender remembers its last good address and asks the LAN by UDP broadcast discovery, so a
+/// changed Go IP is found automatically. Fixed addresses are only needed on networks where
+/// broadcast discovery cannot work (different subnet, UDP blocked, VPN/tailnet): pass them with
+/// `--addr` or the GOINPUT_ADDR environment variable.
+pub const DEFAULT_ADDR: str = ""
 /// UDP port the Go agent listens on for LAN discovery (same number as its TCP port).
 pub const DISCOVER_PORT: u16 = 34567u16
 const DISCOVER_WAIT_MS: u64 = 450u64
@@ -765,7 +766,7 @@ fn parse_args() -> Options needs { std.sys.Env } {
 fn run() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, SenderWin, std.os.Libc } {
     let opts = parse_args()
     if opts.help {
-        log_line("usage: gosender [--addr host:port[,host:port...]] [--token TOKEN] [--seconds N]\n  token also read from GOINPUT_TOKEN; addresses also read from GOINPUT_ADDR\n  default order: last good address, UDP LAN discovery, then ${DEFAULT_ADDR}\n  discovery needs UDP ${DISCOVER_PORT} on the Go agent; --discover forces it with --addr, --no-discover disables it\n  while running: Ctrl+Alt+F9 forces keyboard/mouse back to the MSI screen\n")
+        log_line("usage: gosender [--addr host:port[,host:port...]] [--token TOKEN] [--seconds N] [--discover|--no-discover]\n  token also read from GOINPUT_TOKEN; fixed candidates also read from GOINPUT_ADDR\n  default order: last good address, UDP LAN discovery (needs UDP ${DISCOVER_PORT} on the Go agent)\n  --addr/GOINPUT_ADDR add fixed candidates and turn discovery off; --discover forces it on\n  while running: Ctrl+Alt+F9 forces keyboard/mouse back to the MSI screen\n")
         return 0u8
     }
     if opts.token.len() < 8u64 {
@@ -773,7 +774,7 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio
         return 2u8
     }
     let candidates = parse_candidates(opts.addr)
-    if candidates.len() == 0u64 {
+    if !opts.discover && candidates.len() == 0u64 {
         log_line("sender: no usable address in --addr/GOINPUT_ADDR (expected host:port[,host:port...])\n")
         return 3u8
     }
@@ -801,10 +802,10 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio
                 attempt += 1u64
                 let remain_ms = remaining_ms(total_ms, clock.elapsed_ms())
                 let delay = if total_ms > 0u64 && remain_ms < wait_ms { remain_ms } else { wait_ms }
-                if opts.discover {
-                    log_line("sender: discovery and all addresses failed (${opts.addr}), retry in ${delay}ms\n")
-                } else {
+                if opts.addr.len() > 0u64 {
                     log_line("sender: all addresses failed (${opts.addr}), retry in ${delay}ms\n")
+                } else {
+                    log_line("sender: discovery found no Go, retry in ${delay}ms\n")
                 }
                 std.time.sleep(std.time.millis(delay.to_i64()))
                 continue
