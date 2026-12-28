@@ -246,11 +246,19 @@ int32_t gi_agent_focus(uint32_t nx, uint32_t ny) {
     return 0;
 }
 
-// Stop accepting input, release every key/button and leave the cursor where it is.
+// Stop accepting input, release every key/button and park the Go cursor in the bottom-right
+// corner so it does not linger on the top edge after leaving back to the MSI screen. When focus
+// is entered again, gi_agent_focus immediately places it at the top edge anyway.
 int32_t gi_agent_unfocus(void) {
     g_focused = 0;
     release_all();
     restore_pointer_speed();
+    ensure_dpi_aware();
+    int w = GetSystemMetrics(SM_CXSCREEN);
+    int h = GetSystemMetrics(SM_CYSCREEN);
+    if (w > 0 && h > 0) {
+        SetCursorPos(w - 1, h - 1);
+    }
     return 0;
 }
 

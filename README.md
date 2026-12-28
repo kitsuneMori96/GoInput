@@ -12,7 +12,7 @@ MSI 承担采集、批处理、重连、心跳与统计；Go 侧只做监听、�
   - v2 新增：`Focus`（flags：0 取消、1 进入 Go 顶部）携带归一化坐标 `Point { x, y }`（4 字节，0..65535）；`Leave` 同样携带 `Point`；横向滚轮通过 `EV_WHEEL` 的 flags bit0 表示。
 - `agent/`：Go 端入口 `agent.main`，`agent/win/inject_win.c` 为 Win32 注入 shim。
   - 单线程阻塞 accept → recv；校验 Hello token 后回 Welcome（真实屏幕尺寸、DPI、会话号，PerMonitorV2 物理像素）。新版 sender 在 Hello 末尾附带 MSI 指针速度（`SPI_GETMOUSESPEED`，1..20），旧版无此字段也可连接。
-  - `Focus(enter)`：在内存中把 Go 的指针速度临时设为 MSI 的滑块值（`SPI_SETMOUSESPEED`，`fWinIni=0` 不写注册表），再用 `SetCursorPos` 把 Go 光标放到顶部对应 x；`Focus(cancel)`/`Leave`/断线时释放所有按键/按钮并把 Go 指针速度恢复原值，因此 Go 触控板/本地使用不受影响。
+  - `Focus(enter)`：在内存中把 Go 的指针速度临时设为 MSI 的滑块值（`SPI_SETMOUSESPEED`，`fWinIni=0` 不写注册表），再用 `SetCursorPos` 把 Go 光标放到顶部对应 x；`Focus(cancel)`/`Leave`/断线时释放所有按键/按钮、恢复 Go 指针速度原值，并把 Go 光标停到屏幕右下角，避免箭头一直悬在屏幕顶端，因此 Go 触控板/本地使用不受影响。
   - 滚轮：`SendInput` 的 `MOUSEEVENTF_WHEEL/HWHEEL` 使用有符号增量本身（±120 为一格），不是 `WM_MOUSEWHEEL` 的高字打包格式；一格在 Go 上与 MSI 一样滚动 3 行。
   - `Input`：每批只调用一次 `SendInput`；记录已按下的键和按钮。批次内相对位移把光标推到屏幕上沿（`y<=0` 且向上意图）时，自动释放按键并回 `Pong` + `Leave`（带归一化 x）。
   - 看门狗：socket `SO_RCVTIMEO=2.5s`，静默超时断开并释放全部输入；任何退出路径（Bye、断线、协议错误、看门狗）都会释放所有按键/按钮并取消 Focus。连接关闭后继续常驻等待下一次连接。
@@ -71,6 +71,6 @@ gosender.exe --addr 127.0.0.1:34567 --token <token> --seconds 10
 - 本机回环：agent 127.0.0.1:34570 + sender/probe，验证握手、Focus/Pong、Shift 注入、相对移动、顶部 Leave、静默 2.5s 看门狗断开。
 - 指针速度同步：本机用 Hello 附带 speed=9 + Focus，读回 `SPI_GETMOUSESPEED` 为 9、注册表仍为 6；Focus cancel 后恢复 6。
 - 滚轮注入：本机 WinForms 多行文本框接真实 agent，单格 `-120` 向下精确滚动 3 行、`+120` 向上回滚 3 行（与 MSI 的 WheelScrollLines=3 一致）。
-- 跨机自动化：goagent 部署到 Surface Go（真实屏幕 1800×1200、DPI 144），脚本探测 Focus/注入/Leave 正常；合成鼠标经真实 sender 钩子推过 MSI 底边进入 Go（MSI 光标保持在底边 960,1079，不再跳到屏幕中央），向上推出后收到 Leave，MSI 光标落回底边对应 x。
+- 跨机自动化：goagent 部署到 Surface Go（真实屏幕 1800×1200、DPI 144），脚本探测 Focus/注入/Leave 正常；合成鼠标经真实 sender 钩子推过 MSI 底边进入 Go（MSI 光标保持在底边 960,1079，不再跳到屏幕中央），向上推出后收到 Leave，MSI 光标落回底边对应 x；Go 光标在 Focus 期间位于顶边，Leave 后停到右下角（实测 1199,799，逻辑分辨率 1200×800）。
 
 第一轮实测（2026-12-28）：局域网直连 RTT 均值约 6.6ms，tailnet 约 7.7ms；Go 端常驻 RSS 约 3.5–5MB、3 线程、空闲 CPU≈0。
