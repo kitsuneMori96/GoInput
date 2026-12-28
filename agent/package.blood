@@ -6,13 +6,14 @@ Package {
     deps: [
         Dep { name: "protocol", caps: [] }
     ]
-    // Win32 injector shim: SendInput batching, pressed-key tracking, cursor edge detection.
+    // Win32 shims: SendInput injector, pressed-key tracking, cursor edge detection, and the UDP
+    // LAN discovery responder (Winsock + BCrypt HMAC).
     ffi: .Some { value: Ffi {
         symbols: ["gi_agent_*"]
         windows: Link {
-            c_sources: ["win/inject_win.c"]
+            c_sources: ["win/inject_win.c", "win/discover_win.c"]
             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-D_WIN32_WINNT=0x0A00"]
-            libs: ["user32", "kernel32"]
+            libs: ["user32", "kernel32", "ws2_32", "bcrypt"]
         }
     } }
 }

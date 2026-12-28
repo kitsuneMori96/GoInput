@@ -21,6 +21,7 @@ shareable extern service AgentWin {
     fn cursor_x() -> u32 = "gi_agent_cursor_x"
     fn set_pointer_speed(speed: i32) -> i32 = "gi_agent_set_pointer_speed"
     fn pointer_speed() -> i32 = "gi_agent_pointer_speed"
+    fn discover_start(port: u32, token: [u8], log: i32) -> i32 = "gi_agent_discover_start"
 }
 
 @derive(Copy)
@@ -356,6 +357,14 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Clock, A
         defer std.sys.Net.close_quiet(move listener)
         let banner = "goinput agent listening on ${opts.bind}:${opts.port} screen=${geometry.width}x${geometry.height} dpi=${geometry.dpi} session=${geometry.session}\n"
         log_line(banner)
+        // UDP LAN discovery responder (same port number as TCP): answers a sender's broadcast
+        // probe with an HMAC over its nonce, so the MSI can find Go after its LAN IP changes.
+        let token_bytes = std.bytes.of_str(opts.token)
+        let disc_log = if opts.log { 1i32 } else { 0i32 }
+        let disc_started = AgentWin.discover_start(opts.port.to_u32(), token_bytes, disc_log)
+        if opts.log && disc_started == 0i32 {
+            log_line("discover: udp responder failed to start (port in use?)\n")
+        }
         let served = 0u64
         while !opts.once || served == 0u64 {
             let client = std.sys.Net.accept(listener)?

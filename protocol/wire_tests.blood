@@ -212,6 +212,49 @@ test "focus and leave frames carry a normalized point" {
     assert point_fail(bad) == .Some(.BadLength)
 }
 
+test "discover frame carries a nonce and announce verifies only with token and nonce" {
+    let nonce: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        nonce[i] = (i + 1u64).to_u8()
+    }
+    let disc = std.bytes.Bytes.new()
+    write_discover_frame(mut disc, nonce)
+    assert disc.len() == HEADER_BYTES + DISCOVER_BYTES
+    let dh = match peek_frame(disc.view_of()) {
+        .Ready { header, total } => {
+            assert total == disc.len()
+            header
+        }
+        _ => return,
+    }
+    assert dh.kind == KIND_DISCOVER
+    let got = read_discover_nonce(disc.view_of()[HEADER_BYTES..disc.len()])
+    assert got == Option.Some(nonce)
+
+    let token = "0123456789abcdef0123456789abcdef"
+    let ann = std.bytes.Bytes.new()
+    write_announce_frame(mut ann, token, nonce)
+    assert ann.len() == HEADER_BYTES + ANNOUNCE_BYTES
+    assert parse_announce(ann.view_of(), token, nonce)
+    assert !parse_announce(ann.view_of(), token, [9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8])
+    assert !parse_announce(ann.view_of(), "fedcba9876543210fedcba9876543210", nonce)
+    assert !parse_announce(disc.view_of(), token, nonce)
+    ann.push_byte(0u8)
+    assert !parse_announce(ann.view_of(), token, nonce)
+}
+
+test "discover rejects bad version or short nonce" {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_le(9u16)
+    for i in 0..16u64 {
+        payload.push_byte(i.to_u8())
+    }
+    assert read_discover_nonce(payload.view_of()) == Option.None
+    let short = std.bytes.Bytes.new()
+    short.push_u16_le(PROTOCOL_VERSION)
+    assert read_discover_nonce(short.view_of()) == Option.None
+}
+
 test "horizontal wheel keeps its flag" {
     let out = std.bytes.Bytes.new()
     let ev = wheel_h_event(-240i16)

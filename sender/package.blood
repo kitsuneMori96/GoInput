@@ -2,7 +2,7 @@ Package {
     name: "sender"
     version: "0.2.0"
     entry: "sender.main"
-    caps: [.Clock, .Net, .Env, .Stdio]
+    caps: [.Clock, .Net, .Env, .Stdio, .Random]
     deps: [
         Dep { name: "protocol", caps: [] }
     ]

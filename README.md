@@ -41,7 +41,7 @@ pwsh -NoProfile -File scripts/build.ps1 -Task test
 
 1. 首次：复制 `goagent.exe` 到 Go 上任意固定目录（例如 `C:\Users\Administrator\GoInput\`），为其创建桌面快捷方式；在“系统属性 → 环境变量”里为用户变量添加 `GOINPUT_TOKEN=<token>`（或启动时加 `--token <token>`）。
 2. 需要时双击桌面快捷方式启动；关闭窗口即停止。不要做成服务或开机自启。
-3. 防火墙需允许 `goagent.exe` 监听 TCP 34567（专用/公用网络均放行）。
+3. 防火墙需允许 `goagent.exe` 监听 TCP 34567 与 UDP 34567（专用/公用网络均放行）。TCP 走后原来的连接/注入；UDP 只用于局域网发现应答（`New-NetFirewallRule -DisplayName 'GoInput Agent UDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 34567 -Profile Any`）。
 4. 可选参数：`--bind 0.0.0.0`、`--port 34567`、`--token <token>`、`--log`（打印 focus/leave/统计等低频日志）、`--once`（只服务一个连接）。
 
 ```powershell
@@ -51,28 +51,31 @@ goagent.exe --bind 0.0.0.0 --port 34567 --token <token>
 ### MSI（控制端）
 
 1. 首次：为用户变量添加 `GOINPUT_TOKEN=<token>`（与 Go 一致），或每次用 `--token` 传入。
-2. 启动 `build\gosender.exe`：默认按顺序尝试 `192.168.144.137:34567`（局域网直连）和 `100.78.178.26:34567`（tailnet 兜底），先连上的生效；Tailscale 关闭时局域网仍可直接连。地址可用 `--addr host:port[,host:port...]` 或环境变量 `GOINPUT_ADDR` 覆盖（`--addr` 优先），例如 Go 的局域网 IP 变了就改 `GOINPUT_ADDR`；在 MSI 上测试本机回环时显式加 `--addr 127.0.0.1:34567`。
+2. 启动 `build\gosender.exe`，默认按以下顺序找 Go：**上次连成功的地址（进程内缓存）→ 一次 UDP 局域网广播发现 → 固定候选** `192.168.144.137:34567`（局域网）、`100.78.178.26:34567`（tailnet 兜底）。发现流程是朝各网卡子网广播与 `255.255.255.255` 各发一条 `Discover`（带 16 字节随机 nonce），Go 上的 agent 单播回 `Announce`（`HMAC-SHA256(token, "goinput-announce-v1" || nonce)`），校验通过后拿应答源地址去连 TCP；token 不出 MSI，没有 token 的主机伪造不了应答。因此 Go 的局域网 IP 变化后无需改配置。广播过不了路由器/VLAN 或 UDP 被拦截时自动退回固定候选。地址可用 `--addr host:port[,host:port...]` 或环境变量 `GOINPUT_ADDR` 覆盖（`--addr` 优先）；显式指定地址时默认不发现，`--discover` 可强制同时发现，`--no-discover` 可关闭发现。在 MSI 上测试本机回环时显式加 `--addr 127.0.0.1:34567`。
 3. 运行时：把鼠标推过 MSI 屏幕底边进入 Go；在 Go 上把鼠标推到屏幕上沿即回到 MSI；`Ctrl+Alt+F9` 随时强制回到 MSI。程序退出（含 `--seconds` 到时）时会自动取消 Focus 并把光标放回 MSI。
 
 ```powershell
-gosender.exe                                   # 默认候选：局域网 192.168.144.137 优先，tailnet 100.78.178.26 兜底；token 取自 GOINPUT_TOKEN
-gosender.exe --addr 192.168.144.137:34567,100.78.178.26:34567 --token <token>
+gosender.exe                                   # 默认：上次成功地址 → UDP 局域网发现 → 固定候选（局域网 192.168.144.137、tailnet 100.78.178.26）；token 取自 GOINPUT_TOKEN
+gosender.exe --addr 192.168.144.137:34567,100.78.178.26:34567 --token <token>   # 显式候选，不做发现
+gosender.exe --addr 127.0.0.1:1 --discover --seconds 10    # 只用发现（测试/不想写死 IP）
 gosender.exe --addr 127.0.0.1:34567 --token <token> --seconds 10
-$env:GOINPUT_ADDR = '192.168.144.137:34567'    # 只走局域网，或用新 IP
+$env:GOINPUT_ADDR = '192.168.144.137:34567'    # 只走指定地址，或加 --discover 配合发现
 ```
 
 ### 安全与网络
 
-- 直连 TCP，8 字节帧头 + 32 字节 token 校验（不匹配直接断开）；默认候选依次为局域网 `192.168.144.137:34567`、tailnet `100.78.178.26:34567`，连不上才退避重试（IP 以 Go 当前分配为准；可用 `--addr` / `GOINPUT_ADDR` 改候选，逗号分隔）。
+- 直连 TCP，8 字节帧头 + 32 字节 token 校验（不匹配直接断开）；连接顺序为上次成功地址、UDP 局域网发现、固定候选（`192.168.144.137:34567` 局域网、`100.78.178.26:34567` tailnet 兜底），全部失败才退避重试（可用 `--addr` / `GOINPUT_ADDR` 改候选，逗号分隔）。
+- 局域网发现走 UDP 34567：数据报就是协议帧头 + 负载（`kind=9` Discover: `u16 版本 + 16 字节 nonce`；`kind=10` Announce: `u16 版本 + 32 字节 HMAC-SHA256`），agent 端由独立 UDP 线程应答，无状态、不改变单客户端 TCP 会话模型；token 不参与明文传输。
 - token 通过环境变量或命令行传入，不写进仓库或构建产物。
 
 ## 测试
 
-- `blood test`：协议 v2、sender 辅助函数共 24 项单元测试（含 Hello 可选指针速度、滚轮、重连退避、地址候选拆分、`--seconds` 剩余时间不做无符号下溢）。
+- `blood test`：协议 v2、sender 辅助函数共 27 项单元测试（含 Hello 可选指针速度、滚轮、重连退避、地址候选拆分、`--seconds` 剩余时间不做无符号下溢、Discover/Announce 帧与 HMAC 校验、广播地址计算）。
 - 本机回环：agent 127.0.0.1:34570 + sender/probe，验证握手、Focus/Pong、Shift 注入、相对移动、顶部 Leave、静默 2.5s 看门狗断开。
 - 指针速度同步：本机用 Hello 附带 speed=9 + Focus，读回 `SPI_GETMOUSESPEED` 为 9、注册表仍为 6；Focus cancel 后恢复 6。
 - 滚轮注入：本机 WinForms 多行文本框接真实 agent，单格 `-120` 向下精确滚动 3 行、`+120` 向上回滚 3 行（与 MSI 的 WheelScrollLines=3 一致）。
 - 地址候选实测（Go 的 Tailscale 已关闭、局域网可达）：默认参数直接连上 `192.168.144.137:34567`；`--addr 127.0.0.1:1,192.168.144.137:34567` 跳过失败项后连上局域网；全部失败时按退避重试并在 `--seconds` 到时退出；`GOINPUT_ADDR` 生效且被 `--addr` 覆盖。
+- UDP 局域网发现实测（2026-12-28，Go 的 Tailscale 关闭、新 agent 含 UDP 应答同端口 34567）：本机回环 `--addr 127.0.0.1:1 --discover` 与默认参数均经广播找到本机 agent 并连上；部署到 Go 后 MSI 端 `--addr 127.0.0.1:1 --discover --seconds 3` 只靠一次广播就发现 `192.168.144.137:34567` 并连上（Go 日志 `discover: answered 192.168.144.216:...`），`--no-discover` 时不发发现包、仅按给定地址重试。
 - 跨机自动化：goagent 部署到 Surface Go（真实屏幕 1800×1200、DPI 144），脚本探测 Focus/注入/Leave 正常；合成鼠标经真实 sender 钩子推过 MSI 底边进入 Go（MSI 光标保持在底边 960,1079，不再跳到屏幕中央），向上推出后收到 Leave，MSI 光标落回底边对应 x；Go 光标在 Focus 期间位于顶边，Leave 后停到右下角（实测 1199,799，逻辑分辨率 1200×800）。
 
 第一轮实测（2026-12-28）：局域网直连 RTT 均值约 6.6ms，tailnet 约 7.7ms；Go 端常驻 RSS 约 3.5–5MB、3 线程、空闲 CPU≈0。

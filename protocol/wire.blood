@@ -27,6 +27,17 @@ pub const KIND_PONG: u8 = 5
 pub const KIND_BYE: u8 = 6
 pub const KIND_FOCUS: u8 = 7
 pub const KIND_LEAVE: u8 = 8
+/// LAN discovery (UDP datagrams, one frame per datagram, same 8-byte header): the sender
+/// broadcasts `Discover` carrying a random nonce to the agent's UDP port; the agent answers
+/// unicast with `Announce` carrying HMAC-SHA256(token, context || nonce). The token itself never
+/// crosses the network and a host without the token cannot forge an answer.
+pub const KIND_DISCOVER: u8 = 9
+pub const KIND_ANNOUNCE: u8 = 10
+pub const DISCOVER_NONCE_LEN: u64 = 16u64
+pub const ANNOUNCE_TAG_LEN: u64 = 32u64
+pub const DISCOVER_BYTES: u64 = 2u64 + DISCOVER_NONCE_LEN
+pub const ANNOUNCE_BYTES: u64 = 2u64 + ANNOUNCE_TAG_LEN
+const ANNOUNCE_CONTEXT: str = "goinput-announce-v1"
 
 /// Input event kinds (event `kind`).
 pub const EV_KEY_DOWN: u8 = 1
@@ -98,7 +109,7 @@ pub struct Point {
 }
 
 pub fn is_known_frame_kind(kind: u8) -> bool {
-    kind >= KIND_HELLO && kind <= KIND_LEAVE
+    (kind >= KIND_HELLO && kind <= KIND_LEAVE) || kind == KIND_DISCOVER || kind == KIND_ANNOUNCE
 }
 
 pub fn is_known_event_kind(kind: u8) -> bool {
@@ -347,6 +358,81 @@ pub fn write_point_frame(mut out: std.bytes.Bytes, kind: u8, flags: u8, seq: u32
         seq
     })
     write_point(mut out, p)
+}
+
+/// Append a Discover payload: u16 LE protocol version followed by the 16-byte nonce.
+pub fn write_discover_payload(mut out: std.bytes.Bytes, nonce: [u8]) {
+    write_u16(mut out, PROTOCOL_VERSION)
+    for i in 0..DISCOVER_NONCE_LEN {
+        out.push_byte(nonce[i])
+    }
+}
+
+/// Extract the nonce from a Discover payload; None when malformed or version-mismatched.
+pub fn read_discover_nonce(payload: [u8]) -> Option<[u8; 16]> {
+    if payload.len() != DISCOVER_BYTES { return Option.None }
+    if read_u16(payload, 0u64) != PROTOCOL_VERSION { return Option.None }
+    let nonce: [u8; 16] = [0u8; 16]
+    for i in 0..DISCOVER_NONCE_LEN {
+        nonce[i] = payload[2u64 + i]
+    }
+    Option.Some(nonce)
+}
+
+/// HMAC-SHA256(token, ANNOUNCE_CONTEXT || nonce): proves the agent knows the token without
+/// sending it. Implementations must match the C sender shim's expectations via verify_announce.
+pub fn announce_tag(token: str, nonce: [u8]) -> [u8; 32] {
+    let key = std.bytes.of_str(token)
+    let m = std.crypto.HmacSha256.new(key.view_of())
+    m.update(ANNOUNCE_CONTEXT)
+    m.update(nonce)
+    m.finish()
+}
+
+/// Append an Announce payload: u16 LE protocol version followed by the 32-byte HMAC tag.
+pub fn write_announce_payload(mut out: std.bytes.Bytes, token: str, nonce: [u8]) {
+    let tag = announce_tag(token, nonce)
+    write_u16(mut out, PROTOCOL_VERSION)
+    for i in 0..ANNOUNCE_TAG_LEN {
+        out.push_byte(tag[i])
+    }
+}
+
+/// Constant-time check that an Announce payload was produced by an agent holding `token`.
+pub fn verify_announce(token: str, nonce: [u8], payload: [u8]) -> bool {
+    if payload.len() != ANNOUNCE_BYTES { return false }
+    if read_u16(payload, 0u64) != PROTOCOL_VERSION { return false }
+    let expected = announce_tag(token, nonce)
+    std.crypto.ct_eq(payload[2u64..ANNOUNCE_BYTES], expected)
+}
+
+/// Append a complete Discover frame (one UDP datagram): header + version + nonce.
+pub fn write_discover_frame(mut out: std.bytes.Bytes, nonce: [u8]) {
+    let payload = std.bytes.Bytes.with_capacity(DISCOVER_BYTES)
+    write_discover_payload(mut payload, nonce)
+    write_frame(mut out, KIND_DISCOVER, 0u8, 0u32, payload.view_of())
+}
+
+/// Append a complete Announce frame (one UDP datagram): header + version + HMAC tag.
+pub fn write_announce_frame(mut out: std.bytes.Bytes, token: str, nonce: [u8]) {
+    let payload = std.bytes.Bytes.with_capacity(ANNOUNCE_BYTES)
+    write_announce_payload(mut payload, token, nonce)
+    write_frame(mut out, KIND_ANNOUNCE, 0u8, 0u32, payload.view_of())
+}
+
+/// True when `datagram` is exactly one Announce frame whose tag verifies for `nonce` under
+/// `token`. Anything else (other kind, trailing bytes, wrong tag) is rejected.
+pub fn parse_announce(datagram: [u8], token: str, nonce: [u8]) -> bool {
+    let peeked = peek_frame(datagram)
+    match peeked {
+        .Ready { header, total } => {
+            if header.kind != KIND_ANNOUNCE || total != datagram.len() {
+                return false
+            }
+            verify_announce(token, nonce, datagram[HEADER_BYTES..total])
+        }
+        _ => false,
+    }
 }
 
 /// Optional trailing Hello field: MSI pointer speed (SPI_GETMOUSESPEED, 1..20).

@@ -78,6 +78,18 @@ pub fn parse_candidates(raw: str) -> Vec<str> {
     out
 }
 
+/// Directed /24 broadcast address for a LAN interface address, or None for addresses that must
+/// not be broadcast (0/8, loopback 127/8, multicast/reserved 224+). The subnet mask is not
+/// available here, so /24 is assumed; the sender also always sends to 255.255.255.255, which
+/// reaches every host on the local link regardless of the mask.
+pub fn subnet_broadcast_bits(ip_bits: u32) -> Option<u32> {
+    let first = (ip_bits >> 24u32) & 0xFFu32
+    if first == 0u32 || first == 127u32 || first >= 224u32 {
+        return Option.None
+    }
+    Option.Some((ip_bits & 0xFFFFFF00u32) | 0xFFu32)
+}
+
 /// An absolute coordinate was issued while the MSI cursor sits at the bottom edge and is being
 /// pushed down: the caller enters Go at normalized x. Kept pure for tests.
 pub fn edge_enter_normalized(x_px: u16, msi_width: u32) -> u16 {

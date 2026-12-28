@@ -7,10 +7,14 @@
 /// delta is forwarded; while it is on the MSI screen nothing is swallowed and only heartbeats run.
 namespace sender
 
-/// Default connection candidates, tried in order: Go on the local LAN first (direct, lowest
-/// latency, works with Tailscale off), then Go's stable tailnet address as a fallback. Override
-/// with `--addr host:port[,host:port...]` or the GOINPUT_ADDR environment variable.
+/// Fallback connection candidates used when no `--addr` / GOINPUT_ADDR is given. Before these,
+/// the sender remembers its last good address and asks the LAN by UDP broadcast discovery, so a
+/// changed Go IP is found automatically; these fixed addresses only cover networks where
+/// broadcast discovery cannot work (different subnet, UDP blocked, Tailscale only).
 pub const DEFAULT_ADDR: str = "192.168.144.137:34567,100.78.178.26:34567"
+/// UDP port the Go agent listens on for LAN discovery (same number as its TCP port).
+pub const DISCOVER_PORT: u16 = 34567u16
+const DISCOVER_WAIT_MS: u64 = 450u64
 const CONNECT_TIMEOUT_SEC: i64 = 3i64
 const FLUSH_MS: u64 = 8u64
 const HEARTBEAT_MS: u64 = 500u64
@@ -27,6 +31,12 @@ struct Options {
     token: str
     seconds: u64
     help: bool
+    discover: bool
+}
+
+/// Remembers the address that last connected so steady-state reconnects skip discovery.
+struct LinkState {
+    last_good: str
 }
 
 struct Frame {
@@ -487,34 +497,215 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64) -> u8 needs { st
     reason
 }
 
-/// Try each candidate address in order with the connect timeout and return the first successful
-/// connection. A malformed entry or a failed connect just moves on to the next candidate.
-fn connect_any(candidates: [str]) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Stdio } {
-    let i = 0u64
-    while i < candidates.len() {
-        let parsed: Option<std.sys.SocketAddr> = try {
-            Option.Some(std.sys.SocketAddr.parse(candidates[i])?)
-        } catch {
-            std.Malformed { .. } => Option.None,
+/// Connect to one `host:port` with the handshake connect timeout. Malformed entries and failed
+/// connects log why and return None.
+fn connect_one(addr_text: str) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Stdio } {
+    let parsed: Option<std.sys.SocketAddr> = try {
+        Option.Some(std.sys.SocketAddr.parse(addr_text)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    let addr = match parsed {
+        .Some(a) => a,
+        .None => {
+            log_line("sender: malformed address ${addr_text} (expected host:port)\n")
+            return Option.None
         }
-        match parsed {
-            .Some(addr) => {
-                let timeout = Option.Some(std.os.Timespec { sec: CONNECT_TIMEOUT_SEC, nsec: 0i64 })
-                let fd_opt: Option<std.os.Fd> = try {
-                    Option.Some(std.sys.Net.connect(addr, timeout)?)
-                } catch {
-                    std.sys.IoError { .. } => Option.None,
+    }
+    let timeout = Option.Some(std.os.Timespec { sec: CONNECT_TIMEOUT_SEC, nsec: 0i64 })
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.connect(addr, timeout)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match fd_opt {
+        .Some(f) => Option.Some(f),
+        .None => {
+            log_line("sender: connect ${addr_text} failed\n")
+            Option.None
+        }
+    }
+}
+
+fn random_nonce() -> Option<[u8; 16]> needs { std.sys.Random } {
+    let got: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Random.bytes(protocol.DISCOVER_NONCE_LEN)?)
+    } catch {
+        std.os.Errno { .. } => Option.None,
+    }
+    match got {
+        .Some(v) => {
+            if v.len() < protocol.DISCOVER_NONCE_LEN { return Option.None }
+            let nonce: [u8; 16] = [0u8; 16]
+            let i = 0u64
+            while i < protocol.DISCOVER_NONCE_LEN {
+                nonce[i] = v[i]
+                i += 1u64
+            }
+            Option.Some(nonce)
+        }
+        .None => Option.None,
+    }
+}
+
+/// Broadcast destinations for LAN discovery: the /24 directed broadcast of every non-loopback
+/// IPv4 interface plus the limited broadcast 255.255.255.255, without duplicates.
+fn broadcast_targets() -> Vec<std.sys.Ipv4Addr> needs { std.sys.Net } {
+    let out: Vec<std.sys.Ipv4Addr> = []
+    let addrs: Option<Vec<std.sys.Ipv4Addr>> = try {
+        Option.Some(std.sys.Net.local_addrs()?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match addrs {
+        .Some(list) => {
+            let i = 0u64
+            while i < list.len() {
+                let bits = std.sys.Ipv4Addr.bits(list[i])
+                match subnet_broadcast_bits(bits) {
+                    .Some(b) => {
+                        let seen = false
+                        let j = 0u64
+                        while j < out.len() {
+                            if std.sys.Ipv4Addr.bits(out[j]) == b { seen = true }
+                            j += 1u64
+                        }
+                        if !seen {
+                            out.push(std.sys.Ipv4Addr.from_bits(b))
+                        }
+                    }
+                    .None => {}
                 }
-                match fd_opt {
-                    .Some(f) => return Option.Some(f),
-                    .None => {
-                        log_line("sender: connect ${candidates[i]} failed\n")
+                i += 1u64
+            }
+        }
+        .None => {}
+    }
+    out.push(std.sys.Ipv4Addr.from_bits(0xFFFFFFFFu32))
+    out
+}
+
+/// One LAN discovery round: broadcast a Discover frame with a fresh random nonce, listen up to
+/// `wait_ms` for an Announce whose HMAC verifies under `token`, and return the responder's
+/// `ip:port` address. Uses ephemeral UDP port 0; a single broadcast normally answers in a few ms.
+fn discover_addr(token: str, port: u16, wait_ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc } {
+    let nonce = match random_nonce() {
+        .Some(n) => n,
+        .None => return Option.None,
+    }
+    let frame = std.bytes.Bytes.new()
+    protocol.write_discover_frame(mut frame, nonce)
+    let bind = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0u32), 0u16)
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.bind_udp(bind)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let sock = match fd_opt {
+        .Some(f) => f,
+        .None => return Option.None,
+    }
+    defer std.sys.Net.close_quiet(move sock)
+    let _ = try {
+        std.os.set_option(sock, std.os.SOL_SOCKET, std.os.SO_BROADCAST, 1i32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    let _ = try {
+        std.sys.Net.set_nonblocking(sock, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let targets = broadcast_targets()
+    let i = 0u64
+    while i < targets.len() {
+        let to = std.sys.SocketAddr.v4(targets[i], port)
+        let _ = try {
+            std.sys.Net.send_to(sock, to, frame.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        i += 1u64
+    }
+    let timer = std.time.Timer.start()
+    let rx = std.bytes.Bytes.with_capacity(256)
+    loop {
+        let avail = try {
+            std.sys.Net.readable(sock)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if avail > 0u64 {
+            rx.clear()
+            let info: Option<std.sys.DatagramInfo> = try {
+                Option.Some(std.sys.Net.recv_from(sock, mut rx, 256u64)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            match info {
+                .Some(di) => {
+                    if protocol.parse_announce(rx.view_of(), token, nonce) {
+                        match di.addr.ip() {
+                            .V4(v4) => {
+                                let ip_text = v4.text()
+                                let addr = "${ip_text}:${port}"
+                                return Option.Some(addr)
+                            }
+                            _ => {}
+                        }
                     }
                 }
+                .None => {
+                    std.time.sleep(std.time.millis(1i64))
+                }
             }
+            continue
+        }
+        if timer.elapsed_ms() >= wait_ms {
+            break
+        }
+        std.time.sleep(std.time.millis(5i64))
+    }
+    Option.None
+}
+
+/// One reconnect attempt, in order: cached last-good address, LAN broadcast discovery (when
+/// enabled), then the fixed candidates. The address that connects is remembered for next time.
+fn acquire_connection(mut state: LinkState, candidates: [str], discover: bool, token: str) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    if state.last_good.len() > 0u64 {
+        match connect_one(state.last_good) {
+            .Some(f) => return Option.Some(f),
             .None => {
-                log_line("sender: malformed address ${candidates[i]} (expected host:port)\n")
+                state.last_good = ""
             }
+        }
+    }
+    if discover {
+        match discover_addr(token, DISCOVER_PORT, DISCOVER_WAIT_MS) {
+            .Some(found) => {
+                log_line("sender: discovered Go at ${found}\n")
+                match connect_one(found) {
+                    .Some(f) => {
+                        state.last_good = found.clone()
+                        return Option.Some(f)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    let i = 0u64
+    while i < candidates.len() {
+        match connect_one(candidates[i]) {
+            .Some(f) => {
+                state.last_good = candidates[i].clone()
+                return Option.Some(f)
+            }
+            .None => {}
         }
         i += 1u64
     }
@@ -523,8 +714,12 @@ fn connect_any(candidates: [str]) -> Option<std.os.Fd> needs { std.sys.Net, std.
 
 fn parse_args() -> Options needs { std.sys.Env } {
     let args = std.os.args()
+    let addr_explicit = false
     let addr = match std.sys.Env.var("GOINPUT_ADDR") {
-        .Some(a) => a,
+        .Some(a) => {
+            addr_explicit = true
+            a
+        }
         .None => DEFAULT_ADDR,
     }
     let token = match std.sys.Env.var("GOINPUT_TOKEN") {
@@ -533,11 +728,14 @@ fn parse_args() -> Options needs { std.sys.Env } {
     }
     let seconds = 0u64
     let help = false
+    let force_discover = false
+    let no_discover = false
     let i = 0u64
     while i < args.len() {
         let a = args[i]
         if a == "--addr" && i + 1u64 < args.len() {
             addr = args[i + 1u64].clone()
+            addr_explicit = true
             i += 2u64
         } else if a == "--token" && i + 1u64 < args.len() {
             token = args[i + 1u64].clone()
@@ -545,6 +743,12 @@ fn parse_args() -> Options needs { std.sys.Env } {
         } else if a == "--seconds" && i + 1u64 < args.len() {
             seconds = std.num.parse_u64(args[i + 1u64]) ?? 0u64
             i += 2u64
+        } else if a == "--discover" {
+            force_discover = true
+            i += 1u64
+        } else if a == "--no-discover" {
+            no_discover = true
+            i += 1u64
         } else if a == "--help" || a == "-h" {
             help = true
             i += 1u64
@@ -552,13 +756,16 @@ fn parse_args() -> Options needs { std.sys.Env } {
             i += 1u64
         }
     }
-    Options { addr, token, seconds, help }
+    // Discovery is on by default only when addresses come from the built-in defaults; explicit
+    // --addr / GOINPUT_ADDR means "connect exactly here" unless --discover is passed too.
+    let discover = force_discover || (!addr_explicit && !no_discover)
+    Options { addr, token, seconds, help, discover }
 }
 
-fn run() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, SenderWin, std.os.Libc } {
+fn run() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, SenderWin, std.os.Libc } {
     let opts = parse_args()
     if opts.help {
-        log_line("usage: gosender [--addr host:port[,host:port...]] [--token TOKEN] [--seconds N]\n  token also read from GOINPUT_TOKEN; addresses also read from GOINPUT_ADDR\n  default candidates (in order): ${DEFAULT_ADDR}\n  while running: Ctrl+Alt+F9 forces keyboard/mouse back to the MSI screen\n")
+        log_line("usage: gosender [--addr host:port[,host:port...]] [--token TOKEN] [--seconds N]\n  token also read from GOINPUT_TOKEN; addresses also read from GOINPUT_ADDR\n  default order: last good address, UDP LAN discovery, then ${DEFAULT_ADDR}\n  discovery needs UDP ${DISCOVER_PORT} on the Go agent; --discover forces it with --addr, --no-discover disables it\n  while running: Ctrl+Alt+F9 forces keyboard/mouse back to the MSI screen\n")
         return 0u8
     }
     if opts.token.len() < 8u64 {
@@ -580,12 +787,13 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, S
     let attempt = 0u64
     let code = 0u8
     let running = true
+    let state = LinkState { last_good: "" }
     while running {
         let elapsed = clock.elapsed_ms()
         if total_ms > 0u64 && elapsed >= total_ms {
             break
         }
-        let fd_opt = connect_any(candidates.view_of())
+        let fd_opt = acquire_connection(mut state, candidates.view_of(), opts.discover, opts.token)
         let fd = match fd_opt {
             .Some(f) => f,
             .None => {
@@ -593,7 +801,11 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, S
                 attempt += 1u64
                 let remain_ms = remaining_ms(total_ms, clock.elapsed_ms())
                 let delay = if total_ms > 0u64 && remain_ms < wait_ms { remain_ms } else { wait_ms }
-                log_line("sender: all addresses failed (${opts.addr}), retry in ${delay}ms\n")
+                if opts.discover {
+                    log_line("sender: discovery and all addresses failed (${opts.addr}), retry in ${delay}ms\n")
+                } else {
+                    log_line("sender: all addresses failed (${opts.addr}), retry in ${delay}ms\n")
+                }
                 std.time.sleep(std.time.millis(delay.to_i64()))
                 continue
             }

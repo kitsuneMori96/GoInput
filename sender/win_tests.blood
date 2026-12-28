@@ -54,6 +54,19 @@ test "address candidates split on commas and keep order" {
     assert none.len() == 0u64
 }
 
+test "broadcast target is the /24 subnet for LAN addresses only" {
+    let lan = subnet_broadcast_bits(0xC0A890D8u32)
+    assert lan == Option.Some(0xC0A890FFu32)
+    let tail = subnet_broadcast_bits(0x644E23F1u32)
+    assert tail == Option.Some(0x644E23FFu32)
+    let loopback = subnet_broadcast_bits(0x7F000001u32)
+    assert loopback == Option.None
+    let mcast = subnet_broadcast_bits(0xE00000FBu32)
+    assert mcast == Option.None
+    let zero = subnet_broadcast_bits(0u32)
+    assert zero == Option.None
+}
+
 test "vertical edge entry keeps horizontal proportion" {
     assert edge_enter_normalized(0u16, 1920u32) == 0u16
     assert edge_enter_normalized(1919u16, 1920u32) == 65535u16
