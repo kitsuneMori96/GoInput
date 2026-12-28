@@ -202,6 +202,11 @@ pub fn write_frame(mut out: std.bytes.Bytes, kind: u8, flags: u8, seq: u32, payl
     out.push_bytes(payload)
 }
 
+/// Append a complete frame with an empty payload (Ping, Pong, Bye).
+pub fn write_empty_frame(mut out: std.bytes.Bytes, kind: u8, flags: u8, seq: u32) {
+    write_header(mut out, Header { len: 0u16, kind, flags, seq })
+}
+
 /// Append a complete `Input` frame carrying `events`.
 pub fn write_input(mut out: std.bytes.Bytes, seq: u32, events: [Event]) {
     write_header(mut out, Header {
@@ -266,4 +271,58 @@ pub fn push_coalesced(mut events: Vec<Event>, ev: Event) {
         }
     }
     events.push(ev)
+}
+/// Result of looking for one complete frame at the front of a receive buffer.
+@derive(Copy, Eq)
+pub enum Peek {
+    NeedMore
+    Bad
+    Ready { header: Header, total: u64 }
+}
+
+fn header_of(bytes: [u8]) -> Option<Header> {
+    try {
+        Option.Some(read_header(bytes)?)
+    } catch {
+        WireError.Truncated | WireError.BadKind | WireError.BadLength => Option.None,
+    }
+}
+
+/// Non-destructive frame scan: `Ready.total` includes the 8-byte header.
+pub fn peek_frame(bytes: [u8]) -> Peek {
+    if bytes.len() < HEADER_BYTES { return .NeedMore }
+    let h = match header_of(bytes) {
+        .Some(h) => h,
+        .None => return .Bad,
+    }
+    let total = HEADER_BYTES + h.len.to_u64()
+    if bytes.len() < total { return .NeedMore }
+    .Ready { header: h, total }
+}
+
+/// Validate a Hello payload: u16 LE protocol version followed by the token text.
+pub fn hello_matches(payload: [u8], token: str) -> bool {
+    if payload.len() != 2u64 + token.len() { return false }
+    let ver = payload[0u64].to_u16() | (payload[1u64].to_u16() << 8)
+    ver == PROTOCOL_VERSION && token_matches(payload[2u64..], token)
+}
+
+/// Constant-length token check over raw bytes vs the configured token text.
+pub fn token_matches(payload: [u8], token: str) -> bool {
+    if payload.len() != token.len() { return false }
+    for i in 0..payload.len() {
+        if payload[i] != token.byte(i) { return false }
+    }
+    true
+}
+
+/// Drop one complete frame (`total` bytes) from the front of `rx`.
+pub fn consume_frame(mut rx: std.bytes.Bytes, total: u64) {
+    if total >= rx.len() {
+        rx.clear()
+        return
+    }
+    let rest = rx.len() - total
+    rx.copy_within(0, total, rest)
+    rx.truncate(rest)
 }

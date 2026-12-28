@@ -108,3 +108,45 @@ test "extended key flag survives the wire" {
     assert back.flags == KEY_EXTENDED
     assert back.a == 0x48u16
 }
+
+test "peek waits for a whole frame then consume leaves the tail" {
+    let out = std.bytes.Bytes.new()
+    write_frame(mut out, KIND_PING, 0u8, 9u32, [1u8, 2u8, 3u8, 4u8])
+    write_frame(mut out, KIND_BYE, 0u8, 10u32, [])
+    let rx = std.bytes.Bytes.new()
+    for i in 0..out.len() {
+        rx.push_byte(out.view_of()[i])
+    }
+    let first = peek_frame(rx.view_of())
+    assert first == .Ready { header: Header { len: 4u16, kind: KIND_PING, flags: 0u8, seq: 9u32 }, total: 12u64 }
+    consume_frame(mut rx, 12u64)
+    assert rx.len() == HEADER_BYTES
+    let second = peek_frame(rx.view_of())
+    assert second == .Ready { header: Header { len: 0u16, kind: KIND_BYE, flags: 0u8, seq: 10u32 }, total: HEADER_BYTES }
+    consume_frame(mut rx, HEADER_BYTES)
+    assert rx.len() == 0u64
+    assert peek_frame(rx.view_of()) == .NeedMore
+}
+
+test "peek reports a bad header" {
+    let bad: Vec<u8> = [0u8, 0u8, 77u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert peek_frame(bad.view_of()) == .Bad
+}
+
+test "hello payload needs version and token" {
+    let hello = std.bytes.Bytes.new()
+    hello.push_u16_le(PROTOCOL_VERSION)
+    hello.push_str("abc")
+    assert hello_matches(hello.view_of(), "abc")
+    assert !hello_matches(hello.view_of(), "abd")
+    let old = std.bytes.Bytes.new()
+    old.push_u16_le(2u16)
+    old.push_str("abc")
+    assert !hello_matches(old.view_of(), "abc")
+}
+
+test "token comparison is exact" {
+    assert token_matches(std.bytes.of_str("secret-token"), "secret-token")
+    assert !token_matches(std.bytes.of_str("secret-tokeN"), "secret-token")
+    assert !token_matches(std.bytes.of_str("secret"), "secret-token")
+}

@@ -1,13 +1,126 @@
+/// GoInput MSI sender (P1: connectivity and round-trip probe, no capture yet).
+///
+/// Connects to the Go agent, sends Hello with the shared token, waits for Welcome, then sends
+/// `--count` synthetic Input frames one at a time and measures the Pong round trip for each.
 namespace sender
 
-pub fn greet() -> str {
-    "hello from sender\n"
+pub const DEFAULT_ADDR: str = "127.0.0.1:34567"
+pub const DEFAULT_TOKEN: str = "goinput-dev-token"
+pub const DEFAULT_COUNT: u64 = 60
+pub const DEFAULT_INTERVAL_MS: u64 = 8
+
+/// Read one complete frame into `rx`; returns None on EOF or a malformed frame.
+fn read_frame(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<protocol.Header> needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let peeked = protocol.peek_frame(rx.view_of())
+        match peeked {
+            .NeedMore => {
+                let n = std.sys.Net.recv_upto(fd, mut rx, 4096u64)?
+                if n == 0u64 {
+                    return Option.None
+                }
+            }
+            .Bad => return Option.None,
+            .Ready { header, total } => {
+                protocol.consume_frame(mut rx, total)
+                return Option.Some(header)
+            }
+        }
+    }
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
-}
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let addr_text = DEFAULT_ADDR
+    let token = DEFAULT_TOKEN
+    let count = DEFAULT_COUNT
+    let interval_ms = DEFAULT_INTERVAL_MS
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--addr" && i + 1u64 < args.len() {
+            addr_text = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--token" && i + 1u64 < args.len() {
+            token = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--count" && i + 1u64 < args.len() {
+            count = std.num.parse_u64(args[i + 1u64]) ?? DEFAULT_COUNT
+            i += 2u64
+        } else if a == "--interval-ms" && i + 1u64 < args.len() {
+            interval_ms = std.num.parse_u64(args[i + 1u64]) ?? DEFAULT_INTERVAL_MS
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    try {
+        let addr = std.sys.SocketAddr.parse(addr_text)?
+        let timeout = Option.Some(std.os.Timespec { sec: 3i64, nsec: 0i64 })
+        let fd = std.sys.Net.connect(addr, timeout)?
+        defer std.sys.Net.close_quiet(move fd)
+        let rx = std.bytes.Bytes.with_capacity(4096)
 
-test "greets" {
-    assert greet() == "hello from sender\n"
+        // Hello: protocol version (u16 LE) + token bytes, seq 0.
+        let hello = std.bytes.Bytes.new()
+        hello.push_u16_le(protocol.PROTOCOL_VERSION)
+        hello.push_str(token)
+        let out = std.bytes.Bytes.new()
+        protocol.write_frame(mut out, protocol.KIND_HELLO, 0u8, 0u32, hello.view_of())
+        std.sys.Net.send(fd, out.view_of())?
+
+        let welcome_h = match read_frame(fd, mut rx)? {
+            .Some(h) => h,
+            .None => {
+                let _ = std.sys.Stdio.write_out("sender: connection closed before Welcome\n")?
+                return 1u8
+            }
+        }
+        let _ = std.sys.Stdio.write_out("welcome kind=${welcome_h.kind} seq=${welcome_h.seq}\n")?
+
+        let sum_ns = 0u64
+        let min_ns = std.u64.MAX
+        let max_ns = 0u64
+        for seq_i in 0..count {
+            let seq = (seq_i + 1u64).to_u32()
+            let events: Vec<protocol.Event> = [
+                protocol.mouse_abs_event(protocol.normalize_axis(seq_i * 17u64, 1024u64), protocol.normalize_axis(seq_i * 11u64, 768u64)),
+                protocol.key_event(true, 0x1Eu16, false),
+                protocol.mouse_abs_event(protocol.normalize_axis(seq_i * 17u64 + 5u64, 1024u64), protocol.normalize_axis(seq_i * 11u64 + 3u64, 768u64)),
+                protocol.key_event(false, 0x1Eu16, false),
+            ]
+            let frame = std.bytes.Bytes.new()
+            protocol.write_input(mut frame, seq, events.view_of())
+            let timer = std.time.Timer.start()
+            std.sys.Net.send(fd, frame.view_of())?
+            let reply = match read_frame(fd, mut rx)? {
+                .Some(h) => h,
+                .None => {
+                    let _ = std.sys.Stdio.write_out("sender: closed while waiting for Pong ${seq}\n")?
+                    return 1u8
+                }
+            }
+            let elapsed = timer.elapsed_ns()
+            if reply.kind != protocol.KIND_PONG || reply.seq != seq {
+                let _ = std.sys.Stdio.write_out("sender: unexpected reply kind=${reply.kind} seq=${reply.seq} (wanted Pong ${seq})\n")?
+                return 1u8
+            }
+            sum_ns += elapsed
+            if elapsed < min_ns { min_ns = elapsed }
+            if elapsed > max_ns { max_ns = elapsed }
+            if interval_ms > 0u64 {
+                std.time.sleep(std.time.millis(interval_ms.to_i64()))
+            }
+        }
+        let bye = std.bytes.Bytes.new()
+        protocol.write_empty_frame(mut bye, protocol.KIND_BYE, 0u8, 0u32)
+        std.sys.Net.send(fd, bye.view_of())?
+        let avg_ns = if count > 0u64 { sum_ns / count } else { 0u64 }
+        let msg = "pong frames=${count} rtt min=${min_ns / 1000u64}us avg=${avg_ns / 1000u64}us max=${max_ns / 1000u64}us\n"
+        let _ = std.sys.Stdio.write_out(msg)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 2u8,
+        std.Malformed { .. } => 3u8,
+    }
 }

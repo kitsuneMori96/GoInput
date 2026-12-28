@@ -2,4 +2,8 @@ Package {
     name: "agent"
     version: "0.1.0"
     entry: "agent.main"
+    caps: [.Clock, .Net, .Env, .Stdio]
+    deps: [
+        Dep { name: "protocol", caps: [] }
+    ]
 }
