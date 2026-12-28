@@ -420,13 +420,12 @@ uint64_t gi_sender_screen(void) {
     return ((uint64_t)(uint32_t)g_screen_h << 32) | (uint64_t)(uint32_t)g_screen_w;
 }
 
-// Enter Go mode: park the local cursor in the middle of the MSI screen and start swallowing.
+// Enter Go mode: start swallowing input and leave the MSI cursor where it is (the bottom edge
+// where it left the MSI screen). It stays put because WM_MOUSEMOVE is swallowed and all cursor
+// movement from here on is forwarded through raw input, so there is no visible jump.
 uint32_t gi_sender_enter_go(void) {
     ensure_dpi_aware();
     InterlockedExchange(&g_mode, 1);
-    int w = g_screen_w > 0 ? g_screen_w : 1;
-    int h = g_screen_h > 0 ? g_screen_h : 1;
-    SetCursorPos(w / 2, h / 2);
     return 0;
 }
 
