@@ -74,21 +74,21 @@ test "paused or already-focused sender never enters Go on an edge push" {
     assert !can_enter_go(true, true)
 }
 
-test "vertical edge entry keeps horizontal proportion" {
-    assert edge_enter_normalized(0u16, 1920u32) == 0u16
-    assert edge_enter_normalized(1919u16, 1920u32) == 65535u16
-    assert edge_enter_normalized(959u16, 1920u32) == 32750u16
+test "right edge entry keeps vertical proportion" {
+    assert edge_enter_normalized(0u16, 1080u32) == 0u16
+    assert edge_enter_normalized(1079u16, 1080u32) == 65535u16
+    assert edge_enter_normalized(539u16, 1080u32) == 32737u16
 }
 
-test "agent Leave switches back with its normalized x" {
+test "agent Leave switches back with its normalized y" {
     let out = std.bytes.Bytes.new()
-    protocol.write_point_frame(mut out, protocol.KIND_LEAVE, 0u8, 9u32, protocol.Point { x: 30000u16, y: 0u16 })
+    protocol.write_point_frame(mut out, protocol.KIND_LEAVE, 0u8, 9u32, protocol.Point { x: 0u16, y: 30000u16 })
     let h = protocol.read_header(out.view_of())?
     let payload = out.view_of()[protocol.HEADER_BYTES..out.len()]
     let eff = handle_server_frame(h, payload, 1000u64, 0u32, 0u64, false)
     assert !eff.closed
     assert eff.leave
-    assert eff.leave_x == 30000u16
+    assert eff.leave_y == 30000u16
     assert !eff.got_rtt
 }
 

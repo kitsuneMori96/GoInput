@@ -55,10 +55,11 @@ pub const KEY_EXTENDED: u8 = 1
 /// Wheel event flag: horizontal wheel (`a` is the signed delta).
 pub const WHEEL_HORIZONTAL: u8 = 1
 
-/// Focus frame flags. `FOCUS_ENTER_TOP` moves the Go cursor to the top edge at the
-/// payload point; `FOCUS_CANCEL` releases everything and stops forwarding (force local).
+/// Focus frame flags. Go sits to the right of the sender: `FOCUS_ENTER_LEFT` moves the Go
+/// cursor to its left edge at the payload point (`x = 0`, `y` normalized); `FOCUS_CANCEL`
+/// releases everything and stops forwarding (force local).
 pub const FOCUS_CANCEL: u8 = 0
-pub const FOCUS_ENTER_TOP: u8 = 1
+pub const FOCUS_ENTER_LEFT: u8 = 1
 
 /// Mouse button ids.
 pub const BUTTON_LEFT: u8 = 1
@@ -101,7 +102,9 @@ pub struct Welcome {
     pub session: u16
 }
 
-/// Normalized 0..65535 position carried by Focus and Leave frames.
+/// Normalized 0..65535 position carried by Focus and Leave frames. With Go on the right,
+/// Focus(enter) sends the MSI right-edge `y` as `{ x: 0, y }`; Leave sends the Go left-edge `y`
+/// the same way so the sender can return its cursor to the right edge at the same height.
 @derive(Copy, Eq)
 pub struct Point {
     pub x: u16

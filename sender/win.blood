@@ -106,8 +106,8 @@ pub fn subnet_broadcast_bits(ip_bits: u32) -> Option<u32> {
     Option.Some((ip_bits & 0xFFFFFF00u32) | 0xFFu32)
 }
 
-/// An absolute coordinate was issued while the MSI cursor sits at the bottom edge and is being
-/// pushed down: the caller enters Go at normalized x. Kept pure for tests.
-pub fn edge_enter_normalized(x_px: u16, msi_width: u32) -> u16 {
-    protocol.normalize_axis(x_px.to_u64(), msi_width.to_u64())
+/// The cursor was pushed through the MSI right edge at pixel row `coord_px`: the caller enters
+/// Go (to the right) at the left edge with the normalized y. Kept pure for tests.
+pub fn edge_enter_normalized(coord_px: u16, msi_height: u32) -> u16 {
+    protocol.normalize_axis(coord_px.to_u64(), msi_height.to_u64())
 }

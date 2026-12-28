@@ -1,10 +1,11 @@
 /// GoInput MSI sender.
 ///
 /// Captures MSI keyboard/mouse through the Win32 shim and keeps one TCP session to the Go agent.
-/// The Go screen is treated as an extra monitor directly BELOW the MSI screen: pushing the cursor
-/// down through the bottom edge enters Go (Focus), and the Go agent sends Leave when the cursor
-/// exits through its top edge. While the cursor is on Go, every key/button/wheel and raw mouse
-/// delta is forwarded; while it is on the MSI screen nothing is swallowed and only heartbeats run.
+/// The Go screen is treated as an extra monitor directly to the RIGHT of the MSI screen: pushing
+/// the cursor right through the right edge enters Go (Focus), and the Go agent sends Leave when
+/// the cursor exits through its left edge. While the cursor is on Go, every key/button/wheel and
+/// raw mouse delta is forwarded; while it is on the MSI screen nothing is swallowed and only
+/// heartbeats run.
 namespace sender
 
 /// Fixed fallback connection candidates (`host:port[,host:port...]`). Empty by default: the
@@ -24,8 +25,8 @@ const MAX_EVENTS_PER_LOOP: u64 = 2048u64
 const MODE_LOCAL: u8 = 0u8
 const MODE_GO: u8 = 1u8
 const EXIT_STOPPED: u8 = 2u8
-/// Force-local lands the MSI cursor at the bottom edge around the middle of the screen.
-const FORCE_LOCAL_NX: u32 = 32767u32
+/// Force-local lands the MSI cursor at the right edge around the middle of the screen height.
+const FORCE_LOCAL_NY: u32 = 32767u32
 
 struct Options {
     addr: str
@@ -67,7 +68,7 @@ struct Rtt {
 struct NetEffect {
     closed: bool
     leave: bool
-    leave_x: u16
+    leave_y: u16
     got_rtt: bool
     rtt_ns: u64
 }
@@ -83,7 +84,7 @@ fn log_line(text: str) needs { std.sys.Stdio } {
 
 /// Interpret one frame sent by the agent. Pure, so it can be unit tested.
 pub fn handle_server_frame(h: protocol.Header, payload: [u8], now_ns: u64, ping_seq: u32, ping_sent_ns: u64, ping_valid: bool) -> NetEffect {
-    let eff = NetEffect { closed: false, leave: false, leave_x: 0u16, got_rtt: false, rtt_ns: 0u64 }
+    let eff = NetEffect { closed: false, leave: false, leave_y: 0u16, got_rtt: false, rtt_ns: 0u64 }
     if h.kind == protocol.KIND_PONG {
         if ping_valid && h.seq == ping_seq {
             eff.got_rtt = true
@@ -100,7 +101,7 @@ pub fn handle_server_frame(h: protocol.Header, payload: [u8], now_ns: u64, ping_
             }
         }
         eff.leave = true
-        eff.leave_x = p.x
+        eff.leave_y = p.y
         return eff
     }
     // BYE, or anything the agent never sends on its own.
@@ -313,7 +314,7 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64, mut pause: Pause
                                 std.sys.IoError { .. } => false,
                             }
                             batch.clear()
-                            let _ = SenderWin.enter_local(FORCE_LOCAL_NX)
+                            let _ = SenderWin.enter_local(FORCE_LOCAL_NY)
                             mode = MODE_LOCAL
                             if !ok_send {
                                 reason = 1u8
@@ -378,7 +379,7 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64, mut pause: Pause
                         std.sys.IoError { .. } => false,
                     }
                     batch.clear()
-                    let _ = SenderWin.enter_local(FORCE_LOCAL_NX)
+                    let _ = SenderWin.enter_local(FORCE_LOCAL_NY)
                     mode = MODE_LOCAL
                     if !ok_send {
                         reason = 1u8
@@ -388,10 +389,10 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64, mut pause: Pause
                 }
             } else if kind == RAW_EDGE_ENTER {
                 if can_enter_go(mode == MODE_GO, pause.paused) {
-                    let nx = edge_enter_normalized(raw_a(v), msi_w)
+                    let ny = edge_enter_normalized(raw_a(v), msi_h)
                     seq += 1u32
                     let ok_send = try {
-                        send_focus(fd, seq, protocol.FOCUS_ENTER_TOP, nx, 0u16)?
+                        send_focus(fd, seq, protocol.FOCUS_ENTER_LEFT, 0u16, ny)?
                         true
                     } catch {
                         std.sys.IoError { .. } => false,
@@ -510,7 +511,7 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64, mut pause: Pause
                         }
                         if eff.leave {
                             batch.clear()
-                            let _ = SenderWin.enter_local(eff.leave_x.to_u32())
+                            let _ = SenderWin.enter_local(eff.leave_y.to_u32())
                             mode = MODE_LOCAL
                         }
                     }
@@ -577,7 +578,7 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64, mut pause: Pause
 
     // Never leave the MSI cursor parked in the middle or input swallowed after a session ends.
     if mode == MODE_GO {
-        let _ = SenderWin.enter_local(FORCE_LOCAL_NX)
+        let _ = SenderWin.enter_local(FORCE_LOCAL_NY)
     }
     let min_us = if rtt.count > 0u64 { (rtt.min_ns / 1000u64) } else { 0u64 }
     let avg_us = if rtt.count > 0u64 { (rtt.sum_ns / rtt.count) / 1000u64 } else { 0u64 }

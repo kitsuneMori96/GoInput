@@ -2,7 +2,8 @@
 ///
 /// Single-threaded: blocking accept, then blocking recv on one connection at a time. It checks
 /// the Hello token, answers Welcome with the real screen geometry, injects Input batches through
-/// SendInput, and reports Leave when the cursor exits through the top edge back to the MSI screen.
+/// SendInput, and reports Leave when the cursor exits through its left edge back to the MSI screen
+/// (the Go screen sits to the right of the MSI screen).
 /// The process stays resident until the user closes it; disconnects only release input and wait
 /// for the next sender.
 namespace agent
@@ -18,7 +19,7 @@ shareable extern service AgentWin {
     fn focus(nx: u32, ny: u32) -> i32 = "gi_agent_focus"
     fn unfocus() -> i32 = "gi_agent_unfocus"
     fn inject(payload: [u8]) -> i32 = "gi_agent_inject"
-    fn cursor_x() -> u32 = "gi_agent_cursor_x"
+    fn cursor_y() -> u32 = "gi_agent_cursor_y"
     fn set_pointer_speed(speed: i32) -> i32 = "gi_agent_set_pointer_speed"
     fn pointer_speed() -> i32 = "gi_agent_pointer_speed"
     fn discover_start(port: u32, token: [u8], log: i32) -> i32 = "gi_agent_discover_start"
@@ -70,9 +71,9 @@ fn send_pong(fd: std.os.Fd, seq: u32) needs { std.sys.Net } fails { std.sys.IoEr
     std.sys.Net.send(fd, out.view_of())?
 }
 
-fn send_leave(fd: std.os.Fd, seq: u32, x: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+fn send_leave(fd: std.os.Fd, seq: u32, ny: u16) needs { std.sys.Net } fails { std.sys.IoError } {
     let out = std.bytes.Bytes.new()
-    protocol.write_point_frame(mut out, protocol.KIND_LEAVE, 0u8, seq, protocol.Point { x, y: 0u16 })
+    protocol.write_point_frame(mut out, protocol.KIND_LEAVE, 0u8, seq, protocol.Point { x: 0u16, y: ny })
     std.sys.Net.send(fd, out.view_of())?
 }
 
@@ -118,7 +119,7 @@ fn handle_frame(fd: std.os.Fd, h: protocol.Header, payload: [u8], token: str, lo
                 .Some(p) => p,
                 .None => return false,
             }
-            if h.flags == protocol.FOCUS_ENTER_TOP {
+            if h.flags == protocol.FOCUS_ENTER_LEFT {
                 let _ = AgentWin.unfocus()
                 let rc = AgentWin.focus(p.x.to_u32(), p.y.to_u32())
                 if rc < 0i32 {
@@ -167,13 +168,13 @@ fn handle_frame(fd: std.os.Fd, h: protocol.Header, payload: [u8], token: str, lo
                 } else if rc == 1i32 {
                     st.injected += 1u64
                     st.leaves += 1u64
-                    let cx = AgentWin.cursor_x().to_u64()
+                    let cy = AgentWin.cursor_y().to_u64()
                     let _ = AgentWin.unfocus()
                     st.focused = false
-                    let nx = protocol.normalize_axis(cx, st.width.to_u64())
+                    let ny = protocol.normalize_axis(cy, st.height.to_u64())
                     let sent = try {
                         send_pong(fd, h.seq)?
-                        send_leave(fd, h.seq, nx)?
+                        send_leave(fd, h.seq, ny)?
                         true
                     } catch {
                         std.sys.IoError { .. } => false,

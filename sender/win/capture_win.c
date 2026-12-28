@@ -3,9 +3,9 @@
 // and queued in a single-producer/single-consumer ring for the Blood main loop.
 //
 // Mode LOCAL: keyboard/buttons pass through untouched; raw mouse deltas only check whether the
-// cursor is sitting on the bottom edge and being pushed downward (Go is below the MSI screen).
+// cursor is sitting on the right edge and being pushed rightward (Go is right of the MSI screen).
 // Mode GO: keyboard, buttons and wheel are swallowed and queued; raw mouse deltas are queued as
-// relative moves and the MSI cursor stays parked in the middle of the screen.
+// relative moves and the MSI cursor stays parked in place.
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -193,11 +193,16 @@ static void handle_raw_mouse(const RAWMOUSE *m) {
         return;
     }
 
-    // LOCAL: only a downward push while the cursor sits on the bottom edge enters Go.
-    if (dy > 0 && g_screen_h > 0) {
+    // LOCAL: only a rightward push while the cursor sits on the right edge enters Go
+    // (Go is the screen to the right of the MSI). The event carries the cursor's y.
+    if (dx > 0 && g_screen_w > 0) {
         POINT pt;
-        if (GetCursorPos(&pt) && pt.y >= g_screen_h - 1) {
-            push_ev(pack_ev(GI_RAW_EDGE_ENTER, 0, (uint32_t)(uint16_t)pt.x, (uint32_t)(uint16_t)pt.y, 0));
+        if (GetCursorPos(&pt) && pt.x >= g_screen_w - 1) {
+            int y = pt.y;
+            if (y < 0) {
+                y = 0;
+            }
+            push_ev(pack_ev(GI_RAW_EDGE_ENTER, 0, (uint32_t)(uint16_t)y, 0, 0));
         }
     }
 }
@@ -541,7 +546,7 @@ uint64_t gi_sender_screen(void) {
     return ((uint64_t)(uint32_t)g_screen_h << 32) | (uint64_t)(uint32_t)g_screen_w;
 }
 
-// Enter Go mode: start swallowing input and leave the MSI cursor where it is (the bottom edge
+// Enter Go mode: start swallowing input and leave the MSI cursor where it is (the right edge
 // where it left the MSI screen). It stays put because WM_MOUSEMOVE is swallowed and all cursor
 // movement from here on is forwarded through raw input, so there is no visible jump.
 uint32_t gi_sender_enter_go(void) {
@@ -550,17 +555,18 @@ uint32_t gi_sender_enter_go(void) {
     return 0;
 }
 
-// Leave Go mode: warp the cursor to the bottom edge at the normalized x, then pass input through.
-uint32_t gi_sender_enter_local(uint32_t nx) {
+// Leave Go mode: warp the cursor to the right edge at the normalized y (Go is on the right),
+// then pass input through.
+uint32_t gi_sender_enter_local(uint32_t ny) {
     ensure_dpi_aware();
-    if (nx > 65535u) {
-        nx = 65535u;
+    if (ny > 65535u) {
+        ny = 65535u;
     }
     InterlockedExchange(&g_mode, 0);
     int w = g_screen_w > 0 ? g_screen_w : 1;
     int h = g_screen_h > 0 ? g_screen_h : 1;
-    int px = (int)(((uint64_t)nx * (uint64_t)(w - 1)) / 65535u);
-    SetCursorPos(px, h - 1);
+    int py = (int)(((uint64_t)ny * (uint64_t)(h - 1)) / 65535u);
+    SetCursorPos(w - 1, py);
     g_abs_valid = 0;
     return 0;
 }
