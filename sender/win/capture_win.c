@@ -401,6 +401,19 @@ void gi_sender_stop(void) {
 }
 
 
+// MSI pointer speed slider value (SPI_GETMOUSESPEED, 1..20); 0 when unavailable. Sent in Hello
+// so the Go agent can temporarily match the MSI pointer speed while focused.
+int32_t gi_sender_mouse_speed(void) {
+    int speed = 0;
+    if (!SystemParametersInfoW(SPI_GETMOUSESPEED, 0, &speed, 0)) {
+        return 0;
+    }
+    if (speed < 1 || speed > 20) {
+        return 0;
+    }
+    return (int32_t)speed;
+}
+
 // Packed screen size: low 32 bits width, high 32 bits height (physical pixels).
 uint64_t gi_sender_screen(void) {
     ensure_dpi_aware();

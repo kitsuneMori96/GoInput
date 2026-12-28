@@ -19,7 +19,8 @@ shareable extern service AgentWin {
     fn unfocus() -> i32 = "gi_agent_unfocus"
     fn inject(payload: [u8]) -> i32 = "gi_agent_inject"
     fn cursor_x() -> u32 = "gi_agent_cursor_x"
-
+    fn set_pointer_speed(speed: i32) -> i32 = "gi_agent_set_pointer_speed"
+    fn pointer_speed() -> i32 = "gi_agent_pointer_speed"
 }
 
 @derive(Copy)
@@ -81,6 +82,16 @@ fn handle_frame(fd: std.os.Fd, h: protocol.Header, payload: [u8], token: str, lo
             if st.authed || !protocol.hello_matches(payload, token) {
                 return false
             }
+            // Optional Hello speed: 0 clears any preference from an older sender. Applied while
+            // focused and restored on unfocus by the C shim.
+            let hello_speed = match protocol.read_hello_speed(payload, token) {
+                .Some(sp) => sp,
+                .None => 0u16,
+            }
+            let _ = AgentWin.set_pointer_speed(hello_speed.to_i32())
+            if log {
+                log_line("hello speed=${hello_speed}\n")
+            }
             st.authed = true
             let wb = std.bytes.Bytes.new()
             protocol.write_welcome(mut wb, protocol.Welcome {
@@ -121,7 +132,11 @@ fn handle_frame(fd: std.os.Fd, h: protocol.Header, payload: [u8], token: str, lo
                 return false
             }
             if log {
-                log_line(if st.focused { "focus go\n" } else { "focus local\n" })
+                if st.focused {
+                    log_line("focus go speed=${AgentWin.pointer_speed()}\n")
+                } else {
+                    log_line("focus local\n")
+                }
             }
             // Acknowledge focus changes with a Pong carrying the Focus sequence number.
             try {

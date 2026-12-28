@@ -154,6 +154,34 @@ test "hello payload needs version and token" {
     assert !hello_matches(old.view_of(), "abc")
 }
 
+test "hello carries optional pointer speed" {
+    let hello = std.bytes.Bytes.new()
+    hello.push_u16_le(PROTOCOL_VERSION)
+    hello.push_str("abc")
+    let without: Option<u16> = read_hello_speed(hello.view_of(), "abc")
+    assert without == Option.None
+
+    hello.push_u16_le(6u16)
+    assert hello_matches(hello.view_of(), "abc")
+    assert !hello_matches(hello.view_of(), "abd")
+    let with: Option<u16> = read_hello_speed(hello.view_of(), "abc")
+    assert with == Option.Some(6u16)
+
+    let too_fast = std.bytes.Bytes.new()
+    too_fast.push_u16_le(PROTOCOL_VERSION)
+    too_fast.push_str("abc")
+    too_fast.push_u16_le(21u16)
+    assert hello_matches(too_fast.view_of(), "abc")
+    let rejected: Option<u16> = read_hello_speed(too_fast.view_of(), "abc")
+    assert rejected == Option.None
+
+    let extra = std.bytes.Bytes.new()
+    extra.push_u16_le(PROTOCOL_VERSION)
+    extra.push_str("abc")
+    extra.push_u32_le(6u32)
+    assert !hello_matches(extra.view_of(), "abc")
+}
+
 test "token comparison is exact" {
     assert token_matches(std.bytes.of_str("secret-token"), "secret-token")
     assert !token_matches(std.bytes.of_str("secret-tokeN"), "secret-token")

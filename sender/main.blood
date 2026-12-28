@@ -181,6 +181,11 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64) -> u8 needs { st
     let hello = std.bytes.Bytes.new()
     hello.push_u16_le(protocol.PROTOCOL_VERSION)
     hello.push_str(token)
+    // Optional trailing field: MSI pointer speed so Go can match the feel while focused.
+    let msi_speed = SenderWin.mouse_speed()
+    if msi_speed >= 1i32 && msi_speed <= 20i32 {
+        hello.push_u16_le(msi_speed.to_u16())
+    }
     let hello_frame = std.bytes.Bytes.new()
     protocol.write_frame(mut hello_frame, protocol.KIND_HELLO, 0u8, 0u32, hello.view_of())
     let hello_sent = try {
@@ -220,7 +225,7 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64) -> u8 needs { st
         log_line("sender: cannot read MSI screen size\n")
         return 0u8
     }
-    log_line("connected go=${geometry.width}x${geometry.height} msi=${msi_w}x${msi_h}\n")
+    log_line("connected go=${geometry.width}x${geometry.height} msi=${msi_w}x${msi_h} msi_speed=${msi_speed}\n")
 
     // Drop anything captured before or during the handshake so a stale bottom-edge push cannot
     // teleport into Go right after connecting.

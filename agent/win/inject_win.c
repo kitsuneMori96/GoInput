@@ -68,6 +68,13 @@ static int g_focused = 0;
 static uint8_t g_keys[GI_KEY_SLOTS];
 static uint8_t g_buttons[GI_BTN_SLOTS];
 
+// MSI pointer speed (SPI_GETMOUSESPEED / MouseSensitivity 1..20). 0 = do not touch Go's setting.
+// Applied only while focused and restored on unfocus, in memory (fWinIni = 0, no registry write),
+// so Go's own touchpad/pointer setup stays intact when the cursor is back on the MSI screen.
+static int g_pref_speed = 0;
+static int g_orig_speed = 0;
+static int g_speed_applied = 0;
+
 static uint16_t rd_u16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
@@ -173,6 +180,44 @@ uint32_t gi_agent_cursor_x(void) {
     return (uint32_t)pt.x;
 }
 
+// Remember the MSI pointer speed sent in Hello; 0 clears it. Takes effect on the next focus.
+int32_t gi_agent_set_pointer_speed(int32_t speed) {
+    g_pref_speed = (speed >= 1 && speed <= 20) ? (int)speed : 0;
+    return 0;
+}
+
+static void apply_pointer_speed(void) {
+    if (g_speed_applied || g_pref_speed <= 0) {
+        return;
+    }
+    int current = 0;
+    if (!SystemParametersInfoW(SPI_GETMOUSESPEED, 0, &current, 0)) {
+        return;
+    }
+    g_orig_speed = current;
+    g_speed_applied = 1;
+    if (current != g_pref_speed) {
+        SystemParametersInfoW(SPI_SETMOUSESPEED, 0, (PVOID)(intptr_t)g_pref_speed, 0);
+    }
+}
+
+static void restore_pointer_speed(void) {
+    if (!g_speed_applied) {
+        return;
+    }
+    SystemParametersInfoW(SPI_SETMOUSESPEED, 0, (PVOID)(intptr_t)g_orig_speed, 0);
+    g_speed_applied = 0;
+}
+
+// Current effective pointer speed (SPI_GETMOUSESPEED); used only for the optional --log line.
+int32_t gi_agent_pointer_speed(void) {
+    int speed = 0;
+    if (!SystemParametersInfoW(SPI_GETMOUSESPEED, 0, &speed, 0)) {
+        return 0;
+    }
+    return (int32_t)speed;
+}
+
 // Move the Go cursor to the normalized point and begin accepting input.
 int32_t gi_agent_focus(uint32_t nx, uint32_t ny) {
     ensure_dpi_aware();
@@ -195,6 +240,7 @@ int32_t gi_agent_focus(uint32_t nx, uint32_t ny) {
     }
     int px = (int)(((uint64_t)x * (uint64_t)(w - 1)) / 65535u);
     int py = (int)(((uint64_t)y * (uint64_t)(h - 1)) / 65535u);
+    apply_pointer_speed();
     SetCursorPos(px, py);
     g_focused = 1;
     return 0;
@@ -204,6 +250,7 @@ int32_t gi_agent_focus(uint32_t nx, uint32_t ny) {
 int32_t gi_agent_unfocus(void) {
     g_focused = 0;
     release_all();
+    restore_pointer_speed();
     return 0;
 }
 
@@ -292,11 +339,12 @@ int32_t gi_agent_inject(const uint8_t *payload, size_t len) {
                 break;
             }
             case GI_EV_WHEEL: {
+                // INPUT.mi.mouseData for MOUSEEVENTF_WHEEL/HWHEEL takes the signed delta directly
+                // (120 = one notch), unlike WM_MOUSEWHEEL wParam which packs it in the high word.
                 int16_t delta = (int16_t)a;
-                uint32_t data = ((uint32_t)(uint16_t)delta) << 16;
                 memset(inp, 0, sizeof(*inp));
                 inp->type = INPUT_MOUSE;
-                inp->mi.mouseData = data;
+                inp->mi.mouseData = (uint32_t)(int32_t)delta;
                 inp->mi.dwFlags = (flags & GI_WHEEL_HORIZONTAL) ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
                 used++;
                 break;

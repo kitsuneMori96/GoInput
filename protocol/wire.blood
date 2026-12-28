@@ -349,11 +349,28 @@ pub fn write_point_frame(mut out: std.bytes.Bytes, kind: u8, flags: u8, seq: u32
     write_point(mut out, p)
 }
 
-/// Validate a Hello payload: u16 LE protocol version followed by the token text.
+/// Optional trailing Hello field: MSI pointer speed (SPI_GETMOUSESPEED, 1..20).
+pub const HELLO_SPEED_BYTES: u64 = 2u64;
+
+/// Validate a Hello payload: u16 LE protocol version, token text, and an optional u16 LE
+/// pointer speed appended by newer senders (older 2 + token.length payloads stay valid).
 pub fn hello_matches(payload: [u8], token: str) -> bool {
-    if payload.len() != 2u64 + token.len() { return false }
+    let base = 2u64 + token.len()
+    if payload.len() != base && payload.len() != base + HELLO_SPEED_BYTES { return false }
     let ver = payload[0u64].to_u16() | (payload[1u64].to_u16() << 8)
-    ver == PROTOCOL_VERSION && token_matches(payload[2u64..], token)
+    ver == PROTOCOL_VERSION && token_matches(payload[2u64..base], token)
+}
+
+/// Read the optional MSI pointer speed from a valid Hello payload. Returns None for older
+/// senders without the field and for out-of-range values (1..20 is the Windows slider range).
+pub fn read_hello_speed(payload: [u8], token: str) -> Option<u16> {
+    let base = 2u64 + token.len()
+    if payload.len() != base + HELLO_SPEED_BYTES || !hello_matches(payload, token) {
+        return Option.None
+    }
+    let speed = payload[base].to_u16() | (payload[base + 1u64].to_u16() << 8)
+    if speed < 1u16 || speed > 20u16 { return Option.None }
+    Option.Some(speed)
 }
 
 /// Constant-length token check over raw bytes vs the configured token text.
