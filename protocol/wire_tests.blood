@@ -1,0 +1,110 @@
+namespace protocol
+
+fn header_fail(b: [u8]) -> Option<WireError> {
+    try {
+        let _ = read_header(b)?
+        Option.None
+    } catch {
+        e => Option.Some(e)
+    }
+}
+
+fn input_fail(b: [u8]) -> Option<WireError> {
+    try {
+        let _ = read_input(b)?
+        Option.None
+    } catch {
+        e => Option.Some(e)
+    }
+}
+
+test "frame header round trips" {
+    let out = std.bytes.Bytes.new()
+    write_header(mut out, Header { len: 16u16, kind: KIND_INPUT, flags: 2u8, seq: 0x01020304u32 })
+    assert out.len() == HEADER_BYTES
+    let h = read_header(out.view_of())?
+    assert h.len == 16u16
+    assert h.kind == KIND_INPUT
+    assert h.flags == 2u8
+    assert h.seq == 0x01020304u32
+}
+
+test "short header is truncated" {
+    let b = [0u8, 1u8, 3u8]
+    assert header_fail(b) == .Some(.Truncated)
+}
+
+test "unknown frame kind is rejected" {
+    let out = std.bytes.Bytes.new()
+    write_header(mut out, Header { len: 0u16, kind: 99u8, flags: 0u8, seq: 0u32 })
+    assert header_fail(out.view_of()) == .Some(.BadKind)
+}
+
+test "input frame round trips with coalesced moves" {
+    let events: Vec<Event> = []
+    push_coalesced(mut events, mouse_abs_event(1u16, 2u16))
+    push_coalesced(mut events, mouse_abs_event(10u16, 20u16))
+    push_coalesced(mut events, button_event(true, BUTTON_LEFT))
+    push_coalesced(mut events, mouse_abs_event(30u16, 40u16))
+    push_coalesced(mut events, button_event(false, BUTTON_LEFT))
+    push_coalesced(mut events, key_event(true, 0x1Eu16, false))
+    push_coalesced(mut events, key_event(false, 0x1Eu16, false))
+    push_coalesced(mut events, wheel_event(-120i16))
+    assert events.len() == 7u64
+    assert events[0u64].a == 10u16
+    assert events[0u64].b == 20u16
+
+    let out = std.bytes.Bytes.new()
+    write_input(mut out, 7u32, events.view_of())
+    assert out.len() == HEADER_BYTES + 7u64 * EVENT_BYTES
+
+    let h = read_header(out.view_of())?
+    assert h.kind == KIND_INPUT
+    assert h.seq == 7u32
+    assert h.len.to_u64() == 7u64 * EVENT_BYTES
+    let payload = out.view_of()[HEADER_BYTES..out.len()]
+    let decoded = read_input(payload)?
+    assert decoded.len() == events.len()
+    for i in 0..events.len() {
+        assert decoded[i] == events[i]
+    }
+    assert decoded[0u64].kind == EV_MOUSE_ABS
+    assert decoded[1u64].kind == EV_BUTTON_DOWN
+    assert decoded[6u64].kind == EV_WHEEL
+    assert decoded[6u64].a.to_i16() == -120i16
+}
+
+test "event payload length must be a multiple of the event size" {
+    let bad = [1u8, 2u8, 3u8]
+    assert input_fail(bad) == .Some(.BadLength)
+}
+
+test "welcome payload round trips" {
+    let out = std.bytes.Bytes.new()
+    write_welcome(mut out, Welcome { width: 1800u16, height: 1200u16, dpi: 144u16, session: 3u16 })
+    assert out.len() == WELCOME_BYTES
+    let w = read_welcome(out.view_of())?
+    assert w.width == 1800u16
+    assert w.height == 1200u16
+    assert w.dpi == 144u16
+    assert w.session == 3u16
+}
+
+test "axis normalization covers the full range" {
+    assert normalize_axis(0u64, 1920u64) == 0u16
+    assert normalize_axis(1919u64, 1920u64) == 65535u16
+    assert normalize_axis(5000u64, 1920u64) == 65535u16
+    assert normalize_axis(960u64, 1920u64) == 32784u16
+    assert normalize_axis(0u64, 1u64) == 0u16
+}
+
+test "extended key flag survives the wire" {
+    let out = std.bytes.Bytes.new()
+    let ev = key_event(true, 0x48u16, true)
+    write_event(mut out, ev)
+    let back = read_event(out.view_of(), 0u64)?
+    assert back == ev
+    assert back.kind == EV_KEY_DOWN
+    assert back.flags == KEY_EXTENDED
+    assert back.a == 0x48u16
+}

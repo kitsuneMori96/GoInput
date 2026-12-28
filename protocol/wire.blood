@@ -1,0 +1,269 @@
+/// Wire protocol shared by the MSI sender and the Surface Go agent.
+///
+/// Pure Blood, zero FFI, zero capabilities. Everything is little-endian:
+///
+///   frame header (8 bytes): len: u16, kind: u8, flags: u8, seq: u32
+///   input event  (8 bytes): kind: u8, flags: u8, a: u16, b: u16, r: u16
+///
+/// `len` counts payload bytes only. An Input payload is `count * 8` bytes.
+namespace protocol
+
+pub const PROTOCOL_VERSION: u16 = 1
+
+pub const HEADER_BYTES: u64 = 8
+pub const EVENT_BYTES: u64 = 8
+pub const TOKEN_BYTES: u64 = 32
+pub const WELCOME_BYTES: u64 = 8
+pub const MAX_EVENTS: u64 = 256
+pub const MAX_PAYLOAD: u64 = MAX_EVENTS * EVENT_BYTES
+
+/// Frame kinds (header `kind`).
+pub const KIND_HELLO: u8 = 1
+pub const KIND_WELCOME: u8 = 2
+pub const KIND_INPUT: u8 = 3
+pub const KIND_PING: u8 = 4
+pub const KIND_PONG: u8 = 5
+pub const KIND_BYE: u8 = 6
+
+/// Input event kinds (event `kind`).
+pub const EV_KEY_DOWN: u8 = 1
+pub const EV_KEY_UP: u8 = 2
+pub const EV_MOUSE_ABS: u8 = 3
+pub const EV_MOUSE_REL: u8 = 4
+pub const EV_BUTTON_DOWN: u8 = 5
+pub const EV_BUTTON_UP: u8 = 6
+pub const EV_WHEEL: u8 = 7
+pub const EV_HEARTBEAT: u8 = 8
+
+/// Keyboard event flag: extended scan code (E0 prefix).
+pub const KEY_EXTENDED: u8 = 1
+
+/// Mouse button ids.
+pub const BUTTON_LEFT: u8 = 1
+pub const BUTTON_RIGHT: u8 = 2
+pub const BUTTON_MIDDLE: u8 = 3
+pub const BUTTON_X1: u8 = 4
+pub const BUTTON_X2: u8 = 5
+
+/// Why a byte slice is not a valid frame header, event or payload.
+@derive(Copy, Eq)
+pub enum WireError {
+    Truncated
+    BadKind
+    BadLength
+}
+
+@derive(Copy, Eq)
+pub struct Header {
+    pub len: u16
+    pub kind: u8
+    pub flags: u8
+    pub seq: u32
+}
+
+@derive(Copy, Eq)
+pub struct Event {
+    pub kind: u8
+    pub flags: u8
+    pub a: u16
+    pub b: u16
+    pub r: u16
+}
+
+/// Screen geometry reported by the Go agent once per connection.
+@derive(Copy, Eq)
+pub struct Welcome {
+    pub width: u16
+    pub height: u16
+    pub dpi: u16
+    pub session: u16
+}
+
+pub fn is_known_frame_kind(kind: u8) -> bool {
+    kind >= KIND_HELLO && kind <= KIND_BYE
+}
+
+pub fn is_known_event_kind(kind: u8) -> bool {
+    kind >= EV_KEY_DOWN && kind <= EV_HEARTBEAT
+}
+
+/// A key press or release carrying a scan code and the extended flag.
+pub fn key_event(down: bool, scan: u16, extended: bool) -> Event {
+    Event {
+        kind: if down { EV_KEY_DOWN } else { EV_KEY_UP }
+        flags: if extended { KEY_EXTENDED } else { 0u8 }
+        a: scan
+        b: 0u16
+        r: 0u16
+    }
+}
+
+/// Absolute pointer position in 0..65535 screen-normalized units.
+pub fn mouse_abs_event(x: u16, y: u16) -> Event {
+    Event { kind: EV_MOUSE_ABS, flags: 0u8, a: x, b: y, r: 0u16 }
+}
+
+/// Relative pointer delta in pixels.
+pub fn mouse_rel_event(dx: i16, dy: i16) -> Event {
+    Event { kind: EV_MOUSE_REL, flags: 0u8, a: dx.to_u16(), b: dy.to_u16(), r: 0u16 }
+}
+
+pub fn button_event(down: bool, button: u8) -> Event {
+    Event {
+        kind: if down { EV_BUTTON_DOWN } else { EV_BUTTON_UP }
+        flags: 0u8
+        a: button.to_u16()
+        b: 0u16
+        r: 0u16
+    }
+}
+
+/// Wheel delta in Windows units (120 per notch).
+pub fn wheel_event(delta: i16) -> Event {
+    Event { kind: EV_WHEEL, flags: 0u8, a: delta.to_u16(), b: 0u16, r: 0u16 }
+}
+
+pub fn heartbeat_event() -> Event {
+    Event { kind: EV_HEARTBEAT, flags: 0u8, a: 0u16, b: 0u16, r: 0u16 }
+}
+
+fn read_u16(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1u64].to_u16() << 8)
+}
+
+fn read_u32(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8)
+        | (bytes[at + 2u64].to_u32() << 16)
+        | (bytes[at + 3u64].to_u32() << 24)
+}
+
+fn write_u16(mut out: std.bytes.Bytes, v: u16) {
+    out.push_u16_le(v)
+}
+
+fn write_u32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_u32_le(v)
+}
+
+/// Append an 8-byte frame header to `out`.
+pub fn write_header(mut out: std.bytes.Bytes, h: Header) {
+    write_u16(mut out, h.len)
+    out.push_byte(h.kind)
+    out.push_byte(h.flags)
+    write_u32(mut out, h.seq)
+}
+
+/// Decode an 8-byte frame header from the front of `bytes`.
+pub fn read_header(bytes: [u8]) -> Header fails { WireError } {
+    if bytes.len() < HEADER_BYTES { fail WireError.Truncated }
+    let h = Header {
+        len: read_u16(bytes, 0u64)
+        kind: bytes[2u64]
+        flags: bytes[3u64]
+        seq: read_u32(bytes, 4u64)
+    }
+    if !is_known_frame_kind(h.kind) { fail WireError.BadKind }
+    if h.len.to_u64() > MAX_PAYLOAD { fail WireError.BadLength }
+    h
+}
+
+/// Append one 8-byte input event to `out`.
+pub fn write_event(mut out: std.bytes.Bytes, ev: Event) {
+    out.push_byte(ev.kind)
+    out.push_byte(ev.flags)
+    write_u16(mut out, ev.a)
+    write_u16(mut out, ev.b)
+    write_u16(mut out, ev.r)
+}
+
+/// Decode one event at byte offset `at` in `bytes`.
+pub fn read_event(bytes: [u8], at: u64) -> Event fails { WireError } {
+    if bytes.len() < at + EVENT_BYTES { fail WireError.Truncated }
+    let ev = Event {
+        kind: bytes[at]
+        flags: bytes[at + 1u64]
+        a: read_u16(bytes, at + 2u64)
+        b: read_u16(bytes, at + 4u64)
+        r: read_u16(bytes, at + 6u64)
+    }
+    if !is_known_event_kind(ev.kind) { fail WireError.BadKind }
+    ev
+}
+
+/// Append a complete frame (header + payload) to `out`.
+pub fn write_frame(mut out: std.bytes.Bytes, kind: u8, flags: u8, seq: u32, payload: [u8]) {
+    write_header(mut out, Header {
+        len: payload.len().to_u16()
+        kind
+        flags
+        seq
+    })
+    out.push_bytes(payload)
+}
+
+/// Append a complete `Input` frame carrying `events`.
+pub fn write_input(mut out: std.bytes.Bytes, seq: u32, events: [Event]) {
+    write_header(mut out, Header {
+        len: (events.len() * EVENT_BYTES).to_u16()
+        kind: KIND_INPUT
+        flags: 0u8
+        seq
+    })
+    for ev in events {
+        write_event(mut out, ev)
+    }
+}
+
+/// Decode an `Input` payload into its events.
+pub fn read_input(payload: [u8]) -> Vec<Event> fails { WireError } {
+    if payload.len() % EVENT_BYTES != 0u64 { fail WireError.BadLength }
+    let count = payload.len() / EVENT_BYTES
+    if count > MAX_EVENTS { fail WireError.BadLength }
+    let events = Vec.with_capacity(count)
+    loop (i: u64 = 0) {
+        if i >= count { break }
+        events.push(read_event(payload, i * EVENT_BYTES)?)
+        continue(i + 1u64)
+    }
+    events
+}
+
+/// Encode the 8-byte Welcome payload (width, height, dpi, session).
+pub fn write_welcome(mut out: std.bytes.Bytes, w: Welcome) {
+    write_u16(mut out, w.width)
+    write_u16(mut out, w.height)
+    write_u16(mut out, w.dpi)
+    write_u16(mut out, w.session)
+}
+
+pub fn read_welcome(payload: [u8]) -> Welcome fails { WireError } {
+    if payload.len() != WELCOME_BYTES { fail WireError.BadLength }
+    Welcome {
+        width: read_u16(payload, 0u64)
+        height: read_u16(payload, 2u64)
+        dpi: read_u16(payload, 4u64)
+        session: read_u16(payload, 6u64)
+    }
+}
+
+/// Map a physical pixel coordinate to the 0..65535 absolute range (inclusive endpoints).
+pub fn normalize_axis(px: u64, extent: u64) -> u16 {
+    if extent <= 1u64 { return 0u16 }
+    let clamped = if px >= extent { extent - 1u64 } else { px }
+    let v = clamped * 65535u64 / (extent - 1u64)
+    if v > 65535u64 { 65535u16 } else { v.to_u16() }
+}
+
+/// Append `ev` to a frame under construction, coalescing consecutive absolute moves:
+/// only the latest position before the next non-move event matters.
+pub fn push_coalesced(mut events: Vec<Event>, ev: Event) {
+    if ev.kind == EV_MOUSE_ABS && events.len() > 0u64 {
+        let last = events.len() - 1u64
+        if events[last].kind == EV_MOUSE_ABS {
+            events.items.set(last, ev)
+            return
+        }
+    }
+    events.push(ev)
+}

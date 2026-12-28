@@ -1,0 +1,5 @@
+Package {
+    name: "sender"
+    version: "0.1.0"
+    entry: "sender.main"
+}
