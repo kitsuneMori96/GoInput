@@ -52,6 +52,32 @@ pub fn backoff_ms(attempt: u64) -> u64 {
     30000u64
 }
 
+/// Milliseconds left before a `--seconds` run ends: 0 when there is no limit (total_ms == 0) or
+/// the deadline has already passed. Avoids the underflow of a plain `total_ms - elapsed`.
+pub fn remaining_ms(total_ms: u64, elapsed_ms: u64) -> u64 {
+    if total_ms == 0u64 || elapsed_ms >= total_ms {
+        return 0u64
+    }
+    total_ms - elapsed_ms
+}
+
+/// Split a comma-separated address list into connection candidates: spaces around entries are
+/// trimmed and empty entries dropped, so `--addr "lan:34567, tailnet:34567"` and a trailing comma
+/// both work. The order is preserved: earlier entries are preferred.
+pub fn parse_candidates(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = std.text.split(raw, ",")
+    let i = 0u64
+    while i < parts.len() {
+        let entry = std.text.trim(parts[i])
+        if entry.len() > 0u64 {
+            out.push(entry.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
 /// An absolute coordinate was issued while the MSI cursor sits at the bottom edge and is being
 /// pushed down: the caller enters Go at normalized x. Kept pure for tests.
 pub fn edge_enter_normalized(x_px: u16, msi_width: u32) -> u16 {

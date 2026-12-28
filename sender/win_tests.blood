@@ -32,6 +32,28 @@ test "reconnect backoff caps at 30 seconds" {
     assert backoff_ms(99u64) == 30000u64
 }
 
+test "remaining run time never underflows" {
+    assert remaining_ms(0u64, 10u64) == 0u64
+    assert remaining_ms(5000u64, 2000u64) == 3000u64
+    assert remaining_ms(5000u64, 5000u64) == 0u64
+    assert remaining_ms(5000u64, 6000u64) == 0u64
+}
+
+test "address candidates split on commas and keep order" {
+    let two = parse_candidates("192.168.144.137:34567, 100.78.178.26:34567")
+    assert two.len() == 2u64
+    assert two[0u64] == "192.168.144.137:34567"
+    assert two[1u64] == "100.78.178.26:34567"
+
+    let messy = parse_candidates(" a:1 , ,b:2,")
+    assert messy.len() == 2u64
+    assert messy[0u64] == "a:1"
+    assert messy[1u64] == "b:2"
+
+    let none = parse_candidates("  ,  ")
+    assert none.len() == 0u64
+}
+
 test "vertical edge entry keeps horizontal proportion" {
     assert edge_enter_normalized(0u16, 1920u32) == 0u16
     assert edge_enter_normalized(1919u16, 1920u32) == 65535u16

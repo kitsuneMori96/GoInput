@@ -7,7 +7,10 @@
 /// delta is forwarded; while it is on the MSI screen nothing is swallowed and only heartbeats run.
 namespace sender
 
-pub const DEFAULT_ADDR: str = "100.78.178.26:34567"
+/// Default connection candidates, tried in order: Go on the local LAN first (direct, lowest
+/// latency, works with Tailscale off), then Go's stable tailnet address as a fallback. Override
+/// with `--addr host:port[,host:port...]` or the GOINPUT_ADDR environment variable.
+pub const DEFAULT_ADDR: str = "192.168.144.137:34567,100.78.178.26:34567"
 const CONNECT_TIMEOUT_SEC: i64 = 3i64
 const FLUSH_MS: u64 = 8u64
 const HEARTBEAT_MS: u64 = 500u64
@@ -484,9 +487,46 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64) -> u8 needs { st
     reason
 }
 
+/// Try each candidate address in order with the connect timeout and return the first successful
+/// connection. A malformed entry or a failed connect just moves on to the next candidate.
+fn connect_any(candidates: [str]) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Stdio } {
+    let i = 0u64
+    while i < candidates.len() {
+        let parsed: Option<std.sys.SocketAddr> = try {
+            Option.Some(std.sys.SocketAddr.parse(candidates[i])?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+        }
+        match parsed {
+            .Some(addr) => {
+                let timeout = Option.Some(std.os.Timespec { sec: CONNECT_TIMEOUT_SEC, nsec: 0i64 })
+                let fd_opt: Option<std.os.Fd> = try {
+                    Option.Some(std.sys.Net.connect(addr, timeout)?)
+                } catch {
+                    std.sys.IoError { .. } => Option.None,
+                }
+                match fd_opt {
+                    .Some(f) => return Option.Some(f),
+                    .None => {
+                        log_line("sender: connect ${candidates[i]} failed\n")
+                    }
+                }
+            }
+            .None => {
+                log_line("sender: malformed address ${candidates[i]} (expected host:port)\n")
+            }
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
 fn parse_args() -> Options needs { std.sys.Env } {
     let args = std.os.args()
-    let addr = DEFAULT_ADDR
+    let addr = match std.sys.Env.var("GOINPUT_ADDR") {
+        .Some(a) => a,
+        .None => DEFAULT_ADDR,
+    }
     let token = match std.sys.Env.var("GOINPUT_TOKEN") {
         .Some(t) => t,
         .None => "",
@@ -518,12 +558,17 @@ fn parse_args() -> Options needs { std.sys.Env } {
 fn run() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, SenderWin, std.os.Libc } {
     let opts = parse_args()
     if opts.help {
-        log_line("usage: gosender [--addr host:port] [--token TOKEN] [--seconds N]\n  token also read from GOINPUT_TOKEN; default addr ${DEFAULT_ADDR}\n  while running: Ctrl+Alt+F9 forces keyboard/mouse back to the MSI screen\n")
+        log_line("usage: gosender [--addr host:port[,host:port...]] [--token TOKEN] [--seconds N]\n  token also read from GOINPUT_TOKEN; addresses also read from GOINPUT_ADDR\n  default candidates (in order): ${DEFAULT_ADDR}\n  while running: Ctrl+Alt+F9 forces keyboard/mouse back to the MSI screen\n")
         return 0u8
     }
     if opts.token.len() < 8u64 {
         log_line("sender: set --token <token> or GOINPUT_TOKEN (at least 8 characters)\n")
         return 2u8
+    }
+    let candidates = parse_candidates(opts.addr)
+    if candidates.len() == 0u64 {
+        log_line("sender: no usable address in --addr/GOINPUT_ADDR (expected host:port[,host:port...])\n")
+        return 3u8
     }
     let total_ms = opts.seconds * 1000u64
     if SenderWin.start() == 0i32 {
@@ -540,39 +585,25 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, S
         if total_ms > 0u64 && elapsed >= total_ms {
             break
         }
-        let parsed: Option<std.sys.SocketAddr> = try {
-            Option.Some(std.sys.SocketAddr.parse(opts.addr)?)
-        } catch {
-            std.Malformed { .. } => Option.None,
-        }
-        let addr = match parsed {
-            .Some(a) => a,
-            .None => {
-                log_line("sender: malformed --addr (expected host:port)\n")
-                code = 3u8
-                break
-            }
-        }
-        let timeout = Option.Some(std.os.Timespec { sec: CONNECT_TIMEOUT_SEC, nsec: 0i64 })
-        let fd_opt: Option<std.os.Fd> = try {
-            Option.Some(std.sys.Net.connect(addr, timeout)?)
-        } catch {
-            std.sys.IoError { .. } => Option.None,
-        }
+        let fd_opt = connect_any(candidates.view_of())
         let fd = match fd_opt {
             .Some(f) => f,
             .None => {
                 let wait_ms = backoff_ms(attempt)
                 attempt += 1u64
-                let remain_ms = if total_ms > 0u64 { total_ms - clock.elapsed_ms() } else { wait_ms }
-                let delay = if wait_ms < remain_ms { wait_ms } else { remain_ms }
-                log_line("sender: connect ${opts.addr} failed, retry in ${delay}ms\n")
+                let remain_ms = remaining_ms(total_ms, clock.elapsed_ms())
+                let delay = if total_ms > 0u64 && remain_ms < wait_ms { remain_ms } else { wait_ms }
+                log_line("sender: all addresses failed (${opts.addr}), retry in ${delay}ms\n")
                 std.time.sleep(std.time.millis(delay.to_i64()))
                 continue
             }
         }
         let elapsed_after_connect = clock.elapsed_ms()
-        let remaining = if total_ms > 0u64 { total_ms - elapsed_after_connect } else { 0u64 }
+        let remaining = remaining_ms(total_ms, elapsed_after_connect)
+        if total_ms > 0u64 && remaining == 0u64 {
+            std.sys.Net.close_quiet(move fd)
+            break
+        }
         let outcome = run_session(move fd, opts.token, remaining)
         if outcome == EXIT_STOPPED {
             code = 0u8
@@ -590,7 +621,7 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, S
         if total_ms > 0u64 && now >= total_ms {
             break
         }
-        let remain = if total_ms > 0u64 { total_ms - now } else { wait_ms }
+        let remain = if total_ms > 0u64 { remaining_ms(total_ms, now) } else { wait_ms }
         let delay = if wait_ms < remain { wait_ms } else { remain }
         std.time.sleep(std.time.millis(delay.to_i64()))
     }
