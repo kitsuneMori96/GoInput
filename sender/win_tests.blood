@@ -67,6 +67,13 @@ test "broadcast target is the /24 subnet for LAN addresses only" {
     assert zero == Option.None
 }
 
+test "paused or already-focused sender never enters Go on an edge push" {
+    assert can_enter_go(false, false)
+    assert !can_enter_go(false, true)
+    assert !can_enter_go(true, false)
+    assert !can_enter_go(true, true)
+}
+
 test "vertical edge entry keeps horizontal proportion" {
     assert edge_enter_normalized(0u16, 1920u32) == 0u16
     assert edge_enter_normalized(1919u16, 1920u32) == 65535u16

@@ -5,6 +5,21 @@ namespace sender
 pub const RAW_EDGE_ENTER: u8 = 0xF0
 pub const RAW_FORCE_LOCAL: u8 = 0xF1
 
+/// Console commands parsed by capture_win.c from stdin (must match GI_CMD_* there).
+pub const CMD_NONE: u8 = 0u8
+pub const CMD_TOGGLE: u8 = 1u8
+pub const CMD_PAUSE: u8 = 2u8
+pub const CMD_RESUME: u8 = 3u8
+pub const CMD_STATUS: u8 = 4u8
+pub const CMD_QUIT: u8 = 5u8
+pub const CMD_HELP: u8 = 6u8
+
+/// A bottom-edge push may enter Go only from LOCAL while forwarding is not paused
+/// (pause/resume comes from the interactive sender console so UI tests on Go are undisturbed).
+pub fn can_enter_go(mode_is_go: bool, paused: bool) -> bool {
+    !mode_is_go && !paused
+}
+
 shareable extern service SenderWin {
     fn start() -> i32 = "gi_sender_start"
     fn stop() = "gi_sender_stop"
@@ -13,6 +28,7 @@ shareable extern service SenderWin {
     fn enter_local(nx: u32) -> u32 = "gi_sender_enter_local"
     fn next_event() -> u64 = "gi_sender_next_event"
     fn mouse_speed() -> i32 = "gi_sender_mouse_speed"
+    fn poll_command() -> u8 = "gi_sender_poll_command"
 }
 
 /// Unfold the 64-bit ring encoding into a wire event: kind | flags<<8 | a<<16 | b<<32 | r<<48.

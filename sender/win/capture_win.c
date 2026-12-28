@@ -61,6 +61,17 @@ enum {
     GI_RAW_FORCE_LOCAL = 0xF1,
 };
 
+// Console commands typed into the sender's stdin (must match sender/win.blood CMD_*).
+enum {
+    GI_CMD_NONE = 0,
+    GI_CMD_TOGGLE = 1,
+    GI_CMD_PAUSE = 2,
+    GI_CMD_RESUME = 3,
+    GI_CMD_STATUS = 4,
+    GI_CMD_QUIT = 5,
+    GI_CMD_HELP = 6,
+};
+
 #define GI_RING_CAP 8192u
 #define GI_RING_MASK (GI_RING_CAP - 1u)
 
@@ -81,6 +92,15 @@ static int g_hotkey_down = 0;
 static int g_abs_valid = 0;
 static int g_abs_x = 0;
 static int g_abs_y = 0;
+
+// Interactive console commands. The reader thread only reads stdin and parses whole lines; the
+// Blood main loop polls the queue, so commands work both in a session and while reconnecting.
+#define GI_CMD_CAP 16u
+#define GI_CMD_MASK (GI_CMD_CAP - 1u)
+static volatile LONG g_cmd_head = 0;
+static volatile LONG g_cmd_tail = 0;
+static uint8_t g_cmd_ring[GI_CMD_CAP];
+static HANDLE g_cmd_thread = NULL;
 
 static uint64_t pack_ev(uint32_t kind, uint32_t flags, uint32_t a, uint32_t b, uint32_t r) {
     return (uint64_t)(kind & 0xFFu)
@@ -343,6 +363,99 @@ static DWORD WINAPI hook_thread(LPVOID unused) {
     return 0;
 }
 
+static void push_cmd(uint8_t cmd) {
+    LONG tail = g_cmd_tail;
+    LONG next = (tail + 1) & (LONG)GI_CMD_MASK;
+    if (next == g_cmd_head) {
+        return; // full: drop rather than block the reader
+    }
+    g_cmd_ring[tail] = cmd;
+    MemoryBarrier();
+    InterlockedExchange(&g_cmd_tail, next);
+}
+
+static int cmd_eq(const char *s, size_t n, const char *lit) {
+    size_t i = 0;
+    while (lit[i] != '\0') {
+        if (i >= n) {
+            return 0;
+        }
+        char c = s[i];
+        if (c >= 'A' && c <= 'Z') {
+            c = (char)(c - 'A' + 'a');
+        }
+        if (c != lit[i]) {
+            return 0;
+        }
+        i++;
+    }
+    return i == n;
+}
+
+static uint8_t parse_cmd(const char *s, size_t n) {
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t')) {
+        n--;
+    }
+    size_t i = 0;
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) {
+        i++;
+    }
+    const char *w = s + i;
+    size_t wn = n - i;
+    if (wn == 0) {
+        return GI_CMD_TOGGLE; // bare Enter is the fast pause/resume toggle
+    }
+    if (cmd_eq(w, wn, "pause") || cmd_eq(w, wn, "off") || cmd_eq(w, wn, "stop")) {
+        return GI_CMD_PAUSE;
+    }
+    if (cmd_eq(w, wn, "resume") || cmd_eq(w, wn, "on") || cmd_eq(w, wn, "start")) {
+        return GI_CMD_RESUME;
+    }
+    if (cmd_eq(w, wn, "toggle") || cmd_eq(w, wn, "t")) {
+        return GI_CMD_TOGGLE;
+    }
+    if (cmd_eq(w, wn, "status") || cmd_eq(w, wn, "s")) {
+        return GI_CMD_STATUS;
+    }
+    if (cmd_eq(w, wn, "quit") || cmd_eq(w, wn, "exit") || cmd_eq(w, wn, "q")) {
+        return GI_CMD_QUIT;
+    }
+    return GI_CMD_HELP;
+}
+
+static DWORD WINAPI cmd_reader_thread(LPVOID unused) {
+    (void)unused;
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    if (in == NULL || in == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    char line[128];
+    size_t len = 0;
+    char buf[64];
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(in, buf, (DWORD)sizeof(buf), &got, NULL) || got == 0) {
+            if (len > 0) {
+                push_cmd(parse_cmd(line, len));
+            }
+            break;
+        }
+        for (DWORD i = 0; i < got; i++) {
+            char c = buf[i];
+            if (c == '\r') {
+                continue;
+            }
+            if (c == '\n') {
+                push_cmd(parse_cmd(line, len));
+                len = 0;
+            } else if (len < sizeof(line)) {
+                line[len++] = c;
+            }
+        }
+    }
+    return 0;
+}
+
 // Start the hook thread. Returns 1 once hooks and raw input are installed, 0 on failure.
 int32_t gi_sender_start(void) {
     if (g_thread != NULL) {
@@ -354,6 +467,8 @@ int32_t gi_sender_start(void) {
     InterlockedExchange(&g_head, 0);
     InterlockedExchange(&g_tail, 0);
     InterlockedExchange(&g_mode, 0);
+    InterlockedExchange(&g_cmd_head, 0);
+    InterlockedExchange(&g_cmd_tail, 0);
     g_hotkey_down = 0;
     g_abs_valid = 0;
     g_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -380,10 +495,16 @@ int32_t gi_sender_start(void) {
         g_tid = 0;
         return 0;
     }
+    g_cmd_thread = CreateThread(NULL, 0, cmd_reader_thread, NULL, 0, NULL);
     return 1;
 }
 
 void gi_sender_stop(void) {
+    if (g_cmd_thread != NULL) {
+        CancelSynchronousIo(g_cmd_thread);
+        CloseHandle(g_cmd_thread);
+        g_cmd_thread = NULL;
+    }
     if (g_thread == NULL) {
         return;
     }
@@ -442,6 +563,19 @@ uint32_t gi_sender_enter_local(uint32_t nx) {
     SetCursorPos(px, h - 1);
     g_abs_valid = 0;
     return 0;
+}
+
+// Pop one console command (GI_CMD_*), or GI_CMD_NONE when none is pending. Non-blocking.
+int32_t gi_sender_poll_command(void) {
+    LONG head = g_cmd_head;
+    MemoryBarrier();
+    if (head == g_cmd_tail) {
+        return GI_CMD_NONE;
+    }
+    uint8_t cmd = g_cmd_ring[head];
+    MemoryBarrier();
+    InterlockedExchange(&g_cmd_head, (head + 1) & (LONG)GI_CMD_MASK);
+    return (int32_t)cmd;
 }
 
 // Pop one folded event; 0 when the ring is empty. Special kinds: 0xF0 edge-enter, 0xF1 force-local.

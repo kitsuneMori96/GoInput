@@ -33,12 +33,21 @@ struct Options {
     seconds: u64
     help: bool
     discover: bool
+    paused: bool
 }
 
 /// Remembers the address that last connected so steady-state reconnects skip discovery.
 struct LinkState {
     last_good: str
 }
+
+/// User-controlled pause state (interactive console: Enter/pause/resume). Kept across reconnects
+/// so a UI test on Go stays protected even if the TCP session drops and comes back while paused.
+struct PauseState {
+    paused: bool
+}
+
+const CONSOLE_HELP: str = "sender: console commands (type and press Enter):\n  <Enter> / toggle  pause or resume forwarding\n  pause             stop taking MSI keyboard/mouse (cancels Focus if on Go)\n  resume            allow forwarding again\n  status            show paused state, mode and counters\n  quit              cancel Focus, say Bye and exit\n  help              show this list\n"
 
 struct Frame {
     header: protocol.Header
@@ -182,7 +191,7 @@ fn read_frame_wait(fd: std.os.Fd, mut rx: std.bytes.Bytes, timeout_ms: u64) -> O
 
 /// One connected session: Hello/Welcome handshake, then the capture/forward loop.
 /// Returns 0 = handshake failed, 1 = disconnected, 2 = --seconds reached.
-fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, SenderWin, std.os.Libc } {
+fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64, mut pause: PauseState) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, SenderWin, std.os.Libc } {
     defer std.sys.Net.close_quiet(move fd)
     let _ = try {
         std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1i32)?
@@ -270,6 +279,85 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64) -> u8 needs { st
     while !done {
         let t_before = clock.elapsed_ms()
 
+        // 0. Service interactive console commands (stdin reader thread in capture_win.c).
+        let cmd_budget = 0u64
+        while cmd_budget < 8u64 {
+            let cmd = SenderWin.poll_command()
+            if cmd == CMD_NONE {
+                break
+            }
+            cmd_budget += 1u64
+            if cmd == CMD_TOGGLE || cmd == CMD_PAUSE || cmd == CMD_RESUME {
+                let want = if cmd == CMD_TOGGLE {
+                    !pause.paused
+                } else if cmd == CMD_PAUSE {
+                    true
+                } else {
+                    false
+                }
+                if want == pause.paused {
+                    if want {
+                        log_line("sender: already paused\n")
+                    } else {
+                        log_line("sender: already active\n")
+                    }
+                } else {
+                    pause.paused = want
+                    if want {
+                        if mode == MODE_GO {
+                            seq += 1u32
+                            let ok_send = try {
+                                send_focus(fd, seq, protocol.FOCUS_CANCEL, 0u16, 0u16)?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                            batch.clear()
+                            let _ = SenderWin.enter_local(FORCE_LOCAL_NX)
+                            mode = MODE_LOCAL
+                            if !ok_send {
+                                reason = 1u8
+                                done = true
+                                break
+                            }
+                        }
+                        log_line("sender: paused, forwarding off (Enter or resume in the sender console to re-enable)\n")
+                    } else {
+                        log_line("sender: resumed\n")
+                    }
+                }
+            } else if cmd == CMD_STATUS {
+                let mode_name = if mode == MODE_GO { "GO" } else { "LOCAL" }
+                let paused_s = if pause.paused { "true" } else { "false" }
+                log_line("sender: status paused=${paused_s} mode=${mode_name} frames=${frames_total} events=${events_total}\n")
+            } else if cmd == CMD_QUIT {
+                if mode == MODE_GO {
+                    seq += 1u32
+                    let _ = try {
+                        send_focus(fd, seq, protocol.FOCUS_CANCEL, 0u16, 0u16)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    batch.clear()
+                }
+                let _ = try {
+                    send_bye(fd)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                reason = EXIT_STOPPED
+                done = true
+                break
+            } else {
+                log_line(CONSOLE_HELP)
+            }
+        }
+        if done {
+            break
+        }
+
         // 1. Drain captured events. A ring of 8192 slots absorbs hook bursts; the budget keeps
         //    network and flush latency bounded even under a flood.
         let budget = 0u64
@@ -299,7 +387,7 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64) -> u8 needs { st
                     }
                 }
             } else if kind == RAW_EDGE_ENTER {
-                if mode == MODE_LOCAL {
+                if can_enter_go(mode == MODE_GO, pause.paused) {
                     let nx = edge_enter_normalized(raw_a(v), msi_w)
                     seq += 1u32
                     let ok_send = try {
@@ -731,6 +819,7 @@ fn parse_args() -> Options needs { std.sys.Env } {
     let help = false
     let force_discover = false
     let no_discover = false
+    let paused = false
     let i = 0u64
     while i < args.len() {
         let a = args[i]
@@ -750,6 +839,9 @@ fn parse_args() -> Options needs { std.sys.Env } {
         } else if a == "--no-discover" {
             no_discover = true
             i += 1u64
+        } else if a == "--paused" {
+            paused = true
+            i += 1u64
         } else if a == "--help" || a == "-h" {
             help = true
             i += 1u64
@@ -760,13 +852,62 @@ fn parse_args() -> Options needs { std.sys.Env } {
     // Discovery is on by default only when addresses come from the built-in defaults; explicit
     // --addr / GOINPUT_ADDR means "connect exactly here" unless --discover is passed too.
     let discover = force_discover || (!addr_explicit && !no_discover)
-    Options { addr, token, seconds, help, discover }
+    Options { addr, token, seconds, help, discover, paused }
+}
+
+/// Wait up to `wait_ms` outside a session (backoff / before connecting) while servicing console
+/// commands, so pause/status/quit stay responsive even when Go is unreachable. Returns true when
+/// the user asked to quit.
+fn wait_commands(mut pause: PauseState, wait_ms: u64) -> bool needs { std.sys.Clock, std.sys.Stdio, SenderWin } {
+    let waited = 0u64
+    loop {
+        let cmd = SenderWin.poll_command()
+        if cmd != CMD_NONE {
+            if cmd == CMD_QUIT {
+                return true
+            }
+            if cmd == CMD_STATUS {
+                let paused_s = if pause.paused { "true" } else { "false" }
+                log_line("sender: status paused=${paused_s} mode=DISCONNECTED\n")
+            } else if cmd == CMD_TOGGLE || cmd == CMD_PAUSE || cmd == CMD_RESUME {
+                let want = if cmd == CMD_TOGGLE {
+                    !pause.paused
+                } else if cmd == CMD_PAUSE {
+                    true
+                } else {
+                    false
+                }
+                if want != pause.paused {
+                    pause.paused = want
+                    if want {
+                        log_line("sender: paused, forwarding off (Enter or resume in the sender console to re-enable)\n")
+                    } else {
+                        log_line("sender: resumed\n")
+                    }
+                } else if want {
+                    log_line("sender: already paused\n")
+                } else {
+                    log_line("sender: already active\n")
+                }
+            } else {
+                log_line(CONSOLE_HELP)
+            }
+        }
+        if waited >= wait_ms {
+            break
+        }
+        let left = wait_ms - waited
+        let step = if left < 50u64 { left } else { 50u64 }
+        std.time.sleep(std.time.millis(step.to_i64()))
+        waited += step
+    }
+    false
 }
 
 fn run() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, SenderWin, std.os.Libc } {
     let opts = parse_args()
     if opts.help {
-        log_line("usage: gosender [--addr host:port[,host:port...]] [--token TOKEN] [--seconds N] [--discover|--no-discover]\n  token also read from GOINPUT_TOKEN; fixed candidates also read from GOINPUT_ADDR\n  default order: last good address, UDP LAN discovery (needs UDP ${DISCOVER_PORT} on the Go agent)\n  --addr/GOINPUT_ADDR add fixed candidates and turn discovery off; --discover forces it on\n  while running: Ctrl+Alt+F9 forces keyboard/mouse back to the MSI screen\n")
+        log_line("usage: gosender [--addr host:port[,host:port...]] [--token TOKEN] [--seconds N] [--discover|--no-discover] [--paused]\n  token also read from GOINPUT_TOKEN; fixed candidates also read from GOINPUT_ADDR\n  default order: last good address, UDP LAN discovery (needs UDP ${DISCOVER_PORT} on the Go agent)\n  --addr/GOINPUT_ADDR add fixed candidates and turn discovery off; --discover forces it on\n  --paused starts with forwarding paused (Enter or resume in the sender console re-enables)\n  sender console while running: <Enter> or toggle = pause/resume, pause, resume, status, quit, help\n  in-session hotkey: Ctrl+Alt+F9 forces keyboard/mouse back to the MSI screen\n")
         return 0u8
     }
     if opts.token.len() < 8u64 {
@@ -789,9 +930,18 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio
     let code = 0u8
     let running = true
     let state = LinkState { last_good: "" }
+    let pause = PauseState { paused: opts.paused }
+    log_line("sender: console: <Enter> or toggle pauses/resumes, status, quit (help for more)\n")
+    if opts.paused {
+        log_line("sender: starting paused, forwarding off (Enter or resume in the sender console to re-enable)\n")
+    }
     while running {
         let elapsed = clock.elapsed_ms()
         if total_ms > 0u64 && elapsed >= total_ms {
+            break
+        }
+        if wait_commands(mut pause, 0u64) {
+            code = 0u8
             break
         }
         let fd_opt = acquire_connection(mut state, candidates.view_of(), opts.discover, opts.token)
@@ -807,7 +957,10 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio
                 } else {
                     log_line("sender: discovery found no Go, retry in ${delay}ms\n")
                 }
-                std.time.sleep(std.time.millis(delay.to_i64()))
+                if wait_commands(mut pause, delay) {
+                    code = 0u8
+                    break
+                }
                 continue
             }
         }
@@ -817,7 +970,7 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio
             std.sys.Net.close_quiet(move fd)
             break
         }
-        let outcome = run_session(move fd, opts.token, remaining)
+        let outcome = run_session(move fd, opts.token, remaining, mut pause)
         if outcome == EXIT_STOPPED {
             code = 0u8
             break
@@ -836,7 +989,10 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio
         }
         let remain = if total_ms > 0u64 { remaining_ms(total_ms, now) } else { wait_ms }
         let delay = if wait_ms < remain { wait_ms } else { remain }
-        std.time.sleep(std.time.millis(delay.to_i64()))
+        if wait_commands(mut pause, delay) {
+            code = 0u8
+            break
+        }
     }
     code
 }
