@@ -9,6 +9,15 @@ fn header_fail(b: [u8]) -> Option<WireError> {
     }
 }
 
+fn point_fail(b: [u8]) -> Option<WireError> {
+    try {
+        let _ = read_point(b)?
+        Option.None
+    } catch {
+        e => Option.Some(e)
+    }
+}
+
 fn input_fail(b: [u8]) -> Option<WireError> {
     try {
         let _ = read_input(b)?
@@ -149,4 +158,38 @@ test "token comparison is exact" {
     assert token_matches(std.bytes.of_str("secret-token"), "secret-token")
     assert !token_matches(std.bytes.of_str("secret-tokeN"), "secret-token")
     assert !token_matches(std.bytes.of_str("secret"), "secret-token")
+}
+test "focus and leave frames carry a normalized point" {
+    let out = std.bytes.Bytes.new()
+    write_point_frame(mut out, KIND_FOCUS, FOCUS_ENTER_TOP, 3u32, Point { x: 1234u16, y: 0u16 })
+    write_point_frame(mut out, KIND_LEAVE, 0u8, 4u32, Point { x: 4321u16, y: 0u16 })
+    let rx = out.view_of()
+    let first = peek_frame(rx)
+    let fh = match first {
+        .Ready { header, total } => header,
+        _ => return,
+    }
+    assert fh.kind == KIND_FOCUS
+    assert fh.flags == FOCUS_ENTER_TOP
+    assert read_point(rx[HEADER_BYTES..HEADER_BYTES + fh.len.to_u64()])? == Point { x: 1234u16, y: 0u16 }
+    let second_at = HEADER_BYTES + fh.len.to_u64()
+    let second = peek_frame(rx[second_at..])
+    let lh = match second {
+        .Ready { header, total } => header,
+        _ => return,
+    }
+    assert lh.kind == KIND_LEAVE
+    assert read_point(rx[second_at + HEADER_BYTES..second_at + HEADER_BYTES + lh.len.to_u64()])? == Point { x: 4321u16, y: 0u16 }
+    let bad = [1u8, 2u8]
+    assert point_fail(bad) == .Some(.BadLength)
+}
+
+test "horizontal wheel keeps its flag" {
+    let out = std.bytes.Bytes.new()
+    let ev = wheel_h_event(-240i16)
+    write_event(mut out, ev)
+    let back = read_event(out.view_of(), 0u64)?
+    assert back.kind == EV_WHEEL
+    assert back.flags == WHEEL_HORIZONTAL
+    assert back.a.to_i16() == -240i16
 }

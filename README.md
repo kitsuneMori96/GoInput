@@ -1,13 +1,28 @@
 # GoInput
 
-用 Blood 语言写的 MSI → Surface Go 键鼠转发：MSI 采集键鼠并经长连接发送，Surface Go 负责把事件注入本机（UI 测试机放在旁边使用）。MSI 承担采集、批处理、重连、心跳与统计；Go 侧只做监听、校验、注入，保持单线程阻塞与极低占用。
+用 Blood 语言写的 MSI → Surface Go 键鼠转发：MSI 采集键鼠并经长连接发送，Surface Go 负责把事件注入本机。Surface Go 摆放在 MSI 屏幕**正下方**，两块屏幕像一台电脑的上下双屏：光标在哪个屏幕，键盘和鼠标就归谁（按光标确认归属）。
+
+MSI 承担采集、批处理、重连、心跳与统计；Go 侧只做监听、校验、注入，保持单线程阻塞与极低占用（不装服务、不设自启动、不休眠保持，只在用户手动启动时运行）。
 
 ## 结构
 
 - `protocol/`：纯 Blood 协议包（无 FFI、无能力）。8 字节帧头（len u16、kind u8、flags u8、seq u32）与 8 字节事件（kind u8、flags u8、a u16、b u16、r u16，小端）。
-- `agent/`：Go 端入口 `agent.main`。监听 TCP、校验 Hello token、回 Welcome、P1 阶段把 Input 帧回显为同 seq 的 Pong。
-- `sender/`：MSI 端入口 `sender.main`。P1 阶段发送合成 Input 帧测往返时延。
-- `scripts/build.ps1`：check / test / lint / build。
+  - 帧类型：1 Hello、2 Welcome、3 Input、4 Ping、5 Pong、6 Bye、7 Focus、8 Leave。
+  - 事件类型：1 KeyDown、2 KeyUp（a=扫描码，flags bit0=扩展键）、3 MouseAbs、4 MouseRel（a=dx，b=dy，i16）、5 ButtonDown、6 ButtonUp（a=按钮位）、7 Wheel（a=i16 增量，flags bit0=横向滚动）、8 Heartbeat。
+  - v2 新增：`Focus`（flags：0 取消、1 进入 Go 顶部）携带归一化坐标 `Point { x, y }`（4 字节，0..65535）；`Leave` 同样携带 `Point`；横向滚轮通过 `EV_WHEEL` 的 flags bit0 表示。
+- `agent/`：Go 端入口 `agent.main`，`agent/win/inject_win.c` 为 Win32 注入 shim。
+  - 单线程阻塞 accept → recv；校验 Hello token 后回 Welcome（真实屏幕尺寸、DPI、会话号，PerMonitorV2 物理像素）。
+  - `Focus(enter)`：`SetCursorPos` 把 Go 光标放到顶部对应 x；`Focus(cancel)`：释放所有按键/按钮。
+  - `Input`：每批只调用一次 `SendInput`；记录已按下的键和按钮。批次内相对位移把光标推到屏幕上沿（`y<=0` 且向上意图）时，自动释放按键并回 `Pong` + `Leave`（带归一化 x）。
+  - 看门狗：socket `SO_RCVTIMEO=2.5s`，静默超时断开并释放全部输入；任何退出路径（Bye、断线、协议错误、看门狗）都会释放所有按键/按钮并取消 Focus。连接关闭后继续常驻等待下一次连接。
+- `sender/`：MSI 端入口 `sender.main`，`sender/win/capture_win.c` 为 Win32 采集 shim，`sender/win.blood` 为绑定与纯函数辅助。
+  - 隐藏顶层窗口 + 低级键盘/鼠标钩子（`WH_KEYBOARD_LL`、`WH_MOUSE_LL`）+ `RIDEV_INPUTSINK` 原始鼠标输入；钩子线程把事件压入 8192 槽无锁环形队列，Blood 主循环消费。
+  - 两种模式：`LOCAL`（光标在 MSI，钩子放行，只保持心跳与检测底边）；`GO`（吞掉键鼠并转发，鼠标移动使用原始输入相对增量，不受钩子 `pt` 边界钳制）。
+  - MSI 光标碰到底边并继续向下推 → 进入 Go 顶部（x 按比例映射），MSI 光标停到屏幕中央；Go 顶部边缘向上推出时 agent 发 `Leave` → MSI 光标回到 MSI 底边对应 x。
+  - `Ctrl+Alt+F9` 强制回到 MSI（发送 `Focus cancel`，释放按键，光标落到底边中部）。
+  - 批量策略：每 8ms 或遇到按键/按钮/滚轮立即 flush；连续 `MouseAbs` 合并，`MouseRel` 不合并；每帧最多 256 事件；空闲每 500ms 发 `Ping`；2.5s 无回包判定对端失联并回到 LOCAL；断线后按 1/2/5/10/30s 退避重连；重连期间丢弃陈旧输入事件。
+  - `std.os.set_option` 开启 `TCP_NODELAY`，避免 8ms 小包被 Nagle/延迟 ACK 卡住。
+- `scripts/build.ps1`：check / test / lint / build 任务。
 
 ## 构建
 
@@ -18,13 +33,40 @@ pwsh -NoProfile -File scripts/build.ps1 -Task test
 
 脚本自动发现 Blood（`D:\soft\SDK\blood\bin\blood.exe`）与 Clang（`D:\soft\SDK\llvm_admin\LLVM\bin\clang.exe`），并默认设置 `BLOOD_CPU=generic`：Surface Go 的 4415Y 没有 AVX2，默认 x86-64-v3 产物会在 Go 上报 `0xC000001D` 非法指令退出。
 
-## P1 联调
+## 使用
+
+### Surface Go（被控端，手动启动）
+
+1. 首次：复制 `goagent.exe` 到 Go 上任意固定目录（例如 `C:\Users\Administrator\GoInput\`），为其创建桌面快捷方式；在“系统属性 → 环境变量”里为用户变量添加 `GOINPUT_TOKEN=<token>`（或启动时加 `--token <token>`）。
+2. 需要时双击桌面快捷方式启动；关闭窗口即停止。不要做成服务或开机自启。
+3. 防火墙需允许 `goagent.exe` 监听 TCP 34567（专用/公用网络均放行）。
+4. 可选参数：`--bind 0.0.0.0`、`--port 34567`、`--token <token>`、`--log`（打印 focus/leave/统计等低频日志）、`--once`（只服务一个连接）。
 
 ```powershell
-# Go 端（监听 0.0.0.0:34567）
 goagent.exe --bind 0.0.0.0 --port 34567 --token <token>
-# MSI 端
-gosender.exe --addr 192.168.144.137:34567 --token <token> --count 60 --interval-ms 8
 ```
 
-第一轮实测（2026-12-28）：局域网直连往返均值约 6.6ms，tailnet 约 7.7ms；Go 端常驻 RSS 3.5MB、线程 3、空闲 CPU≈0。
+### MSI（控制端）
+
+1. 首次：为用户变量添加 `GOINPUT_TOKEN=<token>`（与 Go 一致），或每次用 `--token` 传入。
+2. 启动 `build\gosender.exe`（默认连接 Go 的 tailnet 地址 `100.78.178.26:34567`）；在 MSI 上测试本机回环时显式加 `--addr 127.0.0.1:34567`。
+3. 运行时：把鼠标推过 MSI 屏幕底边进入 Go；在 Go 上把鼠标推到屏幕上沿即回到 MSI；`Ctrl+Alt+F9` 随时强制回到 MSI。程序退出（含 `--seconds` 到时）时会自动取消 Focus 并把光标放回 MSI。
+
+```powershell
+gosender.exe                                   # 默认 tailnet 地址，token 取自 GOINPUT_TOKEN
+gosender.exe --addr 100.78.178.26:34567 --token <token>
+gosender.exe --addr 127.0.0.1:34567 --token <token> --seconds 10
+```
+
+### 安全与网络
+
+- 直连 TCP，8 字节帧头 + 32 字节 token 校验（不匹配直接断开）；默认走 tailnet `100.78.178.26:34567`，同一局域网时可用 `192.168.144.137:34567`（IP 以 Go 当前分配为准）。
+- token 通过环境变量或命令行传入，不写进仓库或构建产物。
+
+## 测试
+
+- `blood test`：协议 v2、sender 辅助函数共 21 项单元测试。
+- 本机回环：agent 127.0.0.1:34570 + sender/probe，验证握手、Focus/Pong、Shift 注入、相对移动、顶部 Leave、静默 2.5s 看门狗断开。
+- 跨机自动化：goagent 部署到 Surface Go（真实屏幕 1800×1200、DPI 144），脚本探测 Focus/注入/Leave 正常；合成鼠标经真实 sender 钩子推过 MSI 底边进入 Go（MSI 光标停到 960,540），向上推出后收到 Leave，MSI 光标落回 (958,1079)。
+
+第一轮实测（2026-12-28）：局域网直连 RTT 均值约 6.6ms，tailnet 约 7.7ms；Go 端常驻 RSS 约 3.5–5MB、3 线程、空闲 CPU≈0。

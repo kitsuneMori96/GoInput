@@ -16,6 +16,7 @@ pub const TOKEN_BYTES: u64 = 32
 pub const WELCOME_BYTES: u64 = 8
 pub const MAX_EVENTS: u64 = 256
 pub const MAX_PAYLOAD: u64 = MAX_EVENTS * EVENT_BYTES
+pub const POINT_BYTES: u64 = 4
 
 /// Frame kinds (header `kind`).
 pub const KIND_HELLO: u8 = 1
@@ -24,6 +25,8 @@ pub const KIND_INPUT: u8 = 3
 pub const KIND_PING: u8 = 4
 pub const KIND_PONG: u8 = 5
 pub const KIND_BYE: u8 = 6
+pub const KIND_FOCUS: u8 = 7
+pub const KIND_LEAVE: u8 = 8
 
 /// Input event kinds (event `kind`).
 pub const EV_KEY_DOWN: u8 = 1
@@ -37,6 +40,14 @@ pub const EV_HEARTBEAT: u8 = 8
 
 /// Keyboard event flag: extended scan code (E0 prefix).
 pub const KEY_EXTENDED: u8 = 1
+
+/// Wheel event flag: horizontal wheel (`a` is the signed delta).
+pub const WHEEL_HORIZONTAL: u8 = 1
+
+/// Focus frame flags. `FOCUS_ENTER_TOP` moves the Go cursor to the top edge at the
+/// payload point; `FOCUS_CANCEL` releases everything and stops forwarding (force local).
+pub const FOCUS_CANCEL: u8 = 0
+pub const FOCUS_ENTER_TOP: u8 = 1
 
 /// Mouse button ids.
 pub const BUTTON_LEFT: u8 = 1
@@ -79,8 +90,15 @@ pub struct Welcome {
     pub session: u16
 }
 
+/// Normalized 0..65535 position carried by Focus and Leave frames.
+@derive(Copy, Eq)
+pub struct Point {
+    pub x: u16
+    pub y: u16
+}
+
 pub fn is_known_frame_kind(kind: u8) -> bool {
-    kind >= KIND_HELLO && kind <= KIND_BYE
+    kind >= KIND_HELLO && kind <= KIND_LEAVE
 }
 
 pub fn is_known_event_kind(kind: u8) -> bool {
@@ -121,6 +139,11 @@ pub fn button_event(down: bool, button: u8) -> Event {
 /// Wheel delta in Windows units (120 per notch).
 pub fn wheel_event(delta: i16) -> Event {
     Event { kind: EV_WHEEL, flags: 0u8, a: delta.to_u16(), b: 0u16, r: 0u16 }
+}
+
+/// Horizontal wheel delta in Windows units (120 per notch).
+pub fn wheel_h_event(delta: i16) -> Event {
+    Event { kind: EV_WHEEL, flags: WHEEL_HORIZONTAL, a: delta.to_u16(), b: 0u16, r: 0u16 }
 }
 
 pub fn heartbeat_event() -> Event {
@@ -298,6 +321,32 @@ pub fn peek_frame(bytes: [u8]) -> Peek {
     let total = HEADER_BYTES + h.len.to_u64()
     if bytes.len() < total { return .NeedMore }
     .Ready { header: h, total }
+}
+
+/// Append a 4-byte normalized point.
+pub fn write_point(mut out: std.bytes.Bytes, p: Point) {
+    write_u16(mut out, p.x)
+    write_u16(mut out, p.y)
+}
+
+/// Decode a 4-byte normalized point.
+pub fn read_point(payload: [u8]) -> Point fails { WireError } {
+    if payload.len() != POINT_BYTES { fail WireError.BadLength }
+    Point {
+        x: read_u16(payload, 0u64)
+        y: read_u16(payload, 2u64)
+    }
+}
+
+/// Append a complete Focus or Leave frame carrying a normalized point.
+pub fn write_point_frame(mut out: std.bytes.Bytes, kind: u8, flags: u8, seq: u32, p: Point) {
+    write_header(mut out, Header {
+        len: POINT_BYTES.to_u16()
+        kind
+        flags
+        seq
+    })
+    write_point(mut out, p)
 }
 
 /// Validate a Hello payload: u16 LE protocol version followed by the token text.

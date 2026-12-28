@@ -1,9 +1,18 @@
 Package {
     name: "sender"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "sender.main"
     caps: [.Clock, .Net, .Env, .Stdio]
     deps: [
         Dep { name: "protocol", caps: [] }
     ]
+    // Win32 capture shim: low-level hooks, raw mouse input, hidden sink window, event ring.
+    ffi: .Some { value: Ffi {
+        symbols: ["gi_sender_*"]
+        windows: Link {
+            c_sources: ["win/capture_win.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-D_WIN32_WINNT=0x0A00"]
+            libs: ["user32", "kernel32", "winmm"]
+        }
+    } }
 }

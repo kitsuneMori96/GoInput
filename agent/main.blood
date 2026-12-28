@@ -1,30 +1,64 @@
-/// GoInput Surface Go agent (P1: protocol echo, no injection yet).
+/// GoInput Surface Go agent.
 ///
-/// Listens on a TCP address, verifies the Hello token, answers Welcome with the current
-/// screen geometry placeholder, and echoes every Input frame back as a Pong carrying the same
-/// sequence number so the sender can measure round trips. The process serves connections until
-/// stopped; it never exits on its own after a client disconnects.
+/// Single-threaded: blocking accept, then blocking recv on one connection at a time. It checks
+/// the Hello token, answers Welcome with the real screen geometry, injects Input batches through
+/// SendInput, and reports Leave when the cursor exits through the top edge back to the MSI screen.
+/// The process stays resident until the user closes it; disconnects only release input and wait
+/// for the next sender.
 namespace agent
 
 pub const DEFAULT_PORT: u16 = 34567
-pub const DEFAULT_BIND: str = "127.0.0.1"
-pub const DEFAULT_TOKEN: str = "goinput-dev-token"
+pub const DEFAULT_BIND: str = "0.0.0.0"
+/// A silent sender is dropped after this long without any frame (MSI pings every 500 ms).
+pub const WATCHDOG_MS: i32 = 2500i32
+/// Windows SO_RCVTIMEO (winsock2.h); Blood std does not export this option constant.
+const SO_RCVTIMEO_WIN: i32 = 0x1006i32
+shareable extern service AgentWin {
+    fn screen_info(mut out: [u32]) -> i32 = "gi_agent_screen"
+    fn focus(nx: u32, ny: u32) -> i32 = "gi_agent_focus"
+    fn unfocus() -> i32 = "gi_agent_unfocus"
+    fn inject(payload: [u8]) -> i32 = "gi_agent_inject"
+    fn cursor_x() -> u32 = "gi_agent_cursor_x"
 
-@derive(Copy)
-struct Stats {
-    authed: bool
-    frames: u64
-    events: u64
-    moves: u64
-    keys: u64
 }
 
-/// Decode an Input payload, answering None for a malformed body.
+@derive(Copy)
+struct Session {
+    authed: bool
+    focused: bool
+    width: u16
+    height: u16
+    dpi: u16
+    session: u16
+    frames: u64
+    injected: u64
+    skipped: u64
+    leaves: u64
+    errors: u64
+}
+
+struct Options {
+    bind: str
+    port: u16
+    token: str
+    log: bool
+    once: bool
+}
+
 fn decode_input(payload: [u8]) -> Option<Vec<protocol.Event>> {
     try {
         Option.Some(protocol.read_input(payload)?)
     } catch {
         protocol.WireError.Truncated | protocol.WireError.BadKind | protocol.WireError.BadLength => Option.None,
+    }
+}
+
+fn log_line(text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(text)?
+        0u64
+    } catch {
+        std.sys.IoError { .. } => 0u64,
     }
 }
 
@@ -34,31 +68,68 @@ fn send_pong(fd: std.os.Fd, seq: u32) needs { std.sys.Net } fails { std.sys.IoEr
     std.sys.Net.send(fd, out.view_of())?
 }
 
+fn send_leave(fd: std.os.Fd, seq: u32, x: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    protocol.write_point_frame(mut out, protocol.KIND_LEAVE, 0u8, seq, protocol.Point { x, y: 0u16 })
+    std.sys.Net.send(fd, out.view_of())?
+}
+
 /// Handle one complete frame; returns false when the connection should close.
-fn handle_frame(fd: std.os.Fd, h: protocol.Header, payload: [u8], token: str, mut st: Stats) -> bool needs { std.sys.Net } {
+fn handle_frame(fd: std.os.Fd, h: protocol.Header, payload: [u8], token: str, log: bool, mut st: Session) -> bool needs { std.sys.Net, std.sys.Stdio, AgentWin } {
     match h.kind {
         protocol.KIND_HELLO => {
             if st.authed || !protocol.hello_matches(payload, token) {
                 return false
             }
             st.authed = true
-            // P1 geometry placeholder; the P2 C shim reports the real physical metrics.
             let wb = std.bytes.Bytes.new()
             protocol.write_welcome(mut wb, protocol.Welcome {
-                width: 1024u16
-                height: 768u16
-                dpi: 96u16
-                session: 1u16
+                width: st.width
+                height: st.height
+                dpi: st.dpi
+                session: st.session
             })
             let out = std.bytes.Bytes.new()
             protocol.write_frame(mut out, protocol.KIND_WELCOME, 0u8, h.seq, wb.view_of())
-            let sent = try {
+            try {
                 std.sys.Net.send(fd, out.view_of())?
                 true
             } catch {
                 std.sys.IoError { .. } => false,
             }
-            sent
+        }
+        protocol.KIND_FOCUS => {
+            if !st.authed {
+                return false
+            }
+            let p = match decode_point(payload) {
+                .Some(p) => p,
+                .None => return false,
+            }
+            if h.flags == protocol.FOCUS_ENTER_TOP {
+                let _ = AgentWin.unfocus()
+                let rc = AgentWin.focus(p.x.to_u32(), p.y.to_u32())
+                if rc < 0i32 {
+                    st.errors += 1u64
+                    return false
+                }
+                st.focused = true
+            } else if h.flags == protocol.FOCUS_CANCEL {
+                let _ = AgentWin.unfocus()
+                st.focused = false
+            } else {
+                return false
+            }
+            if log {
+                log_line(if st.focused { "focus go\n" } else { "focus local\n" })
+            }
+            // Acknowledge focus changes with a Pong carrying the Focus sequence number.
+            try {
+                send_pong(fd, h.seq)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
         }
         protocol.KIND_INPUT => {
             if !st.authed {
@@ -68,22 +139,46 @@ fn handle_frame(fd: std.os.Fd, h: protocol.Header, payload: [u8], token: str, mu
                 .Some(e) => e,
                 .None => return false,
             }
+            let _ = events
             st.frames += 1u64
-            st.events += events.len()
-            for ev in events {
-                if ev.kind == protocol.EV_MOUSE_ABS || ev.kind == protocol.EV_MOUSE_REL {
-                    st.moves += 1u64
-                } else if ev.kind == protocol.EV_KEY_DOWN || ev.kind == protocol.EV_KEY_UP {
-                    st.keys += 1u64
+            if !st.focused {
+                // In-flight batches after Leave or FocusCancel are dropped, never injected.
+                st.skipped += 1u64
+            } else {
+                let rc = AgentWin.inject(payload)
+                if rc == 0i32 {
+                    st.injected += 1u64
+                } else if rc == 1i32 {
+                    st.injected += 1u64
+                    st.leaves += 1u64
+                    let cx = AgentWin.cursor_x().to_u64()
+                    let _ = AgentWin.unfocus()
+                    st.focused = false
+                    let nx = protocol.normalize_axis(cx, st.width.to_u64())
+                    let sent = try {
+                        send_pong(fd, h.seq)?
+                        send_leave(fd, h.seq, nx)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if log {
+                        log_line("leave -> local\n")
+                    }
+                    return sent
+                } else {
+                    st.errors += 1u64
+                    if log {
+                        log_line("inject failed rc=${rc}\n")
+                    }
                 }
             }
-            let echoed = try {
+            try {
                 send_pong(fd, h.seq)?
                 true
             } catch {
                 std.sys.IoError { .. } => false,
             }
-            echoed
         }
         protocol.KIND_PING => {
             if !st.authed {
@@ -101,11 +196,56 @@ fn handle_frame(fd: std.os.Fd, h: protocol.Header, payload: [u8], token: str, mu
     }
 }
 
-/// Serve one client until it disconnects, sends Bye, or violates the protocol.
-fn serve_client(move fd: std.os.Fd, token: str) needs { std.sys.Net } fails { std.sys.IoError } {
+fn decode_point(payload: [u8]) -> Option<protocol.Point> {
+    try {
+        Option.Some(protocol.read_point(payload)?)
+    } catch {
+        protocol.WireError.Truncated | protocol.WireError.BadKind | protocol.WireError.BadLength => Option.None,
+    }
+}
+
+fn tune_socket(fd: std.os.Fd, log: bool) needs { std.os.Libc, std.sys.Stdio } {
+    // Nagle off keeps 8 ms mouse batches from waiting on delayed ACKs; SO_RCVTIMEO is the
+    // watchdog: a silent sender makes the blocking recv fail and the session releases input.
+    let nodelay_ok = try {
+        std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1i32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    let timeout_ok = try {
+        std.os.set_option(fd, std.os.SOL_SOCKET, SO_RCVTIMEO_WIN, WATCHDOG_MS)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if log && (!nodelay_ok || !timeout_ok) {
+        log_line("socket tuning failed nodelay_ok=${nodelay_ok} timeout_ok=${timeout_ok}\n")
+    }
+}
+
+/// Serve one client until it disconnects, sends Bye, violates the protocol, or goes silent past
+/// the watchdog. `defer` guarantees every pressed key/button is released on the way out.
+fn serve_client(move fd: std.os.Fd, token: str, log: bool, geometry: protocol.Welcome) needs { std.sys.Net, std.sys.Stdio, AgentWin, std.os.Libc } fails { std.sys.IoError } {
     defer std.sys.Net.close_quiet(move fd)
+    defer {
+        let _ = AgentWin.unfocus()
+    }
+    tune_socket(fd, log)
     let rx = std.bytes.Bytes.with_capacity(4096)
-    let st = Stats { authed: false, frames: 0u64, events: 0u64, moves: 0u64, keys: 0u64 }
+    let st = Session {
+        authed: false
+        focused: false
+        width: geometry.width
+        height: geometry.height
+        dpi: geometry.dpi
+        session: geometry.session
+        frames: 0u64
+        injected: 0u64
+        skipped: 0u64
+        leaves: 0u64
+        errors: 0u64
+    }
     loop {
         let n = std.sys.Net.recv_upto(fd, mut rx, 4096u64)?
         if n == 0u64 {
@@ -117,9 +257,12 @@ fn serve_client(move fd: std.os.Fd, token: str) needs { std.sys.Net } fails { st
                 .NeedMore => break,
                 .Bad => return,
                 .Ready { header, total } => {
-                    let keep = handle_frame(fd, header, rx.view_of()[protocol.HEADER_BYTES..total], token, mut st)
+                    let keep = handle_frame(fd, header, rx.view_of()[protocol.HEADER_BYTES..total], token, log, mut st)
                     protocol.consume_frame(mut rx, total)
                     if !keep {
+                        if log {
+                            log_line("session end frames=${st.frames} injected=${st.injected} skipped=${st.skipped} leaves=${st.leaves} errors=${st.errors}\n")
+                        }
                         return
                     }
                 }
@@ -136,11 +279,15 @@ fn bind_addr(bind: str, port: u16) -> Option<std.sys.SocketAddr> {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env } {
+fn parse_args() -> Options needs { std.sys.Env } {
     let args = std.os.args()
     let port = DEFAULT_PORT
     let bind = DEFAULT_BIND
-    let token = DEFAULT_TOKEN
+    let token = match std.sys.Env.var("GOINPUT_TOKEN") {
+        .Some(t) => t,
+        .None => "",
+    }
+    let log = false
     let once = false
     let i = 0u64
     while i < args.len() {
@@ -154,6 +301,9 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env } {
         } else if a == "--token" && i + 1u64 < args.len() {
             token = args[i + 1u64].clone()
             i += 2u64
+        } else if a == "--log" {
+            log = true
+            i += 1u64
         } else if a == "--once" {
             once = true
             i += 1u64
@@ -161,28 +311,67 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env } {
             i += 1u64
         }
     }
-    let addr = match bind_addr(bind, port) {
+    Options { bind, port, token, log, once }
+}
+
+fn run() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Clock, AgentWin, std.os.Libc } {
+    let opts = parse_args()
+    if opts.token.len() < 8u64 {
+        log_line("goinput agent: set --token <token> or GOINPUT_TOKEN (at least 8 characters)\n")
+        return 2u8
+    }
+    let info = [0u32, 0u32, 96u32, 0u32]
+    let session_ok = AgentWin.screen_info(mut info)
+    if session_ok == 0i32 {
+        log_line("goinput agent: not running in the active console session; SendInput would not reach the desktop\n")
+        return 5u8
+    }
+    let geometry = protocol.Welcome {
+        width: info[0].to_u16()
+        height: info[1].to_u16()
+        dpi: info[2].to_u16()
+        session: info[3].to_u16()
+    }
+    let addr = match bind_addr(opts.bind, opts.port) {
         .Some(a) => a,
-        .None => return 2u8,
+        .None => return 3u8,
     }
     try {
         let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
-        let _ = std.sys.Stdio.write_out("goinput agent listening on ${bind}:${port}\n")?
+        let banner = "goinput agent listening on ${opts.bind}:${opts.port} screen=${geometry.width}x${geometry.height} dpi=${geometry.dpi} session=${geometry.session}\n"
+        log_line(banner)
         let served = 0u64
-        while !once || served == 0u64 {
+        while !opts.once || served == 0u64 {
             let client = std.sys.Net.accept(listener)?
             served += 1u64
+            let started = std.time.Timer.start()
             let ok = try {
-                serve_client(move client, token)?
+                serve_client(move client, opts.token, opts.log, geometry)?
                 true
             } catch {
                 std.sys.IoError { .. } => false,
             }
-            let _ = std.sys.Stdio.write_out("client closed ok=${ok} (served ${served})\n")?
+            if opts.log {
+                let ms = std.time.Timer.elapsed_ms(started)
+                log_line("client closed ok=${ok} after ${ms}ms (served ${served})\n")
+            }
         }
         0u8
     } catch {
-        std.sys.IoError { .. } => 1u8,
+        std.sys.IoError { .. } => {
+            log_line("goinput agent: listen failed (port in use?)\n")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        AgentWin
+    } {
+        run()
     }
 }

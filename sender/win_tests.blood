@@ -1,0 +1,75 @@
+namespace sender
+
+test "ring encoding round trips every field" {
+    let ev = protocol.Event { kind: protocol.EV_KEY_DOWN, flags: protocol.KEY_EXTENDED, a: 0x48u16, b: 0u16, r: 0u16 }
+    let v = encode_event(ev)
+    assert raw_kind(v) == protocol.EV_KEY_DOWN
+    assert raw_a(v) == 0x48u16
+    assert decode_event(v) == ev
+
+    let rel = protocol.mouse_rel_event(-7i16, 13i16)
+    let rv = encode_event(rel)
+    let back = decode_event(rv)
+    assert back.kind == protocol.EV_MOUSE_REL
+    assert back.a.to_i16() == -7i16
+    assert back.b.to_i16() == 13i16
+}
+
+test "wheel flags survive ring encoding" {
+    let v = encode_event(protocol.wheel_h_event(-120i16))
+    let back = decode_event(v)
+    assert back.kind == protocol.EV_WHEEL
+    assert back.flags == protocol.WHEEL_HORIZONTAL
+    assert back.a.to_i16() == -120i16
+}
+
+test "reconnect backoff caps at 30 seconds" {
+    assert backoff_ms(0u64) == 1000u64
+    assert backoff_ms(1u64) == 2000u64
+    assert backoff_ms(2u64) == 5000u64
+    assert backoff_ms(3u64) == 10000u64
+    assert backoff_ms(4u64) == 30000u64
+    assert backoff_ms(99u64) == 30000u64
+}
+
+test "vertical edge entry keeps horizontal proportion" {
+    assert edge_enter_normalized(0u16, 1920u32) == 0u16
+    assert edge_enter_normalized(1919u16, 1920u32) == 65535u16
+    assert edge_enter_normalized(959u16, 1920u32) == 32750u16
+}
+
+test "agent Leave switches back with its normalized x" {
+    let out = std.bytes.Bytes.new()
+    protocol.write_point_frame(mut out, protocol.KIND_LEAVE, 0u8, 9u32, protocol.Point { x: 30000u16, y: 0u16 })
+    let h = protocol.read_header(out.view_of())?
+    let payload = out.view_of()[protocol.HEADER_BYTES..out.len()]
+    let eff = handle_server_frame(h, payload, 1000u64, 0u32, 0u64, false)
+    assert !eff.closed
+    assert eff.leave
+    assert eff.leave_x == 30000u16
+    assert !eff.got_rtt
+}
+
+test "matching Pong measures the ping round trip" {
+    let out = std.bytes.Bytes.new()
+    protocol.write_empty_frame(mut out, protocol.KIND_PONG, 0u8, 42u32)
+    let h = protocol.read_header(out.view_of())?
+    let eff = handle_server_frame(h, out.view_of()[protocol.HEADER_BYTES..out.len()], 5_000_000u64, 42u32, 1_000_000u64, true)
+    assert eff.got_rtt
+    assert eff.rtt_ns == 4_000_000u64
+    let stale = handle_server_frame(h, out.view_of()[protocol.HEADER_BYTES..out.len()], 5_000_000u64, 41u32, 1_000_000u64, true)
+    assert !stale.got_rtt
+    assert !stale.closed
+}
+
+test "Bye and malformed Leave close the session" {
+    let bye = std.bytes.Bytes.new()
+    protocol.write_empty_frame(mut bye, protocol.KIND_BYE, 0u8, 0u32)
+    let hb = protocol.read_header(bye.view_of())?
+    assert handle_server_frame(hb, bye.view_of()[protocol.HEADER_BYTES..bye.len()], 0u64, 0u32, 0u64, false).closed
+
+    let bad_leave = std.bytes.Bytes.new()
+    protocol.write_frame(mut bad_leave, protocol.KIND_LEAVE, 0u8, 1u32, std.bytes.of_str("xy"))
+    let hl = protocol.read_header(bad_leave.view_of())?
+    assert handle_server_frame(hl, bad_leave.view_of()[protocol.HEADER_BYTES..bad_leave.len()], 0u64, 0u32, 0u64, false).closed
+}

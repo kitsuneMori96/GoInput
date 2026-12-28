@@ -1,9 +1,18 @@
 Package {
     name: "agent"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "agent.main"
     caps: [.Clock, .Net, .Env, .Stdio]
     deps: [
         Dep { name: "protocol", caps: [] }
     ]
+    // Win32 injector shim: SendInput batching, pressed-key tracking, cursor edge detection.
+    ffi: .Some { value: Ffi {
+        symbols: ["gi_agent_*"]
+        windows: Link {
+            c_sources: ["win/inject_win.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-D_WIN32_WINNT=0x0A00"]
+            libs: ["user32", "kernel32"]
+        }
+    } }
 }

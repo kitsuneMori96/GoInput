@@ -1,0 +1,446 @@
+// GoInput MSI capture shim. A dedicated hook thread installs WH_KEYBOARD_LL + WH_MOUSE_LL and
+// registers raw mouse input on a hidden window. Events are folded into the 64-bit wire layout
+// and queued in a single-producer/single-consumer ring for the Blood main loop.
+//
+// Mode LOCAL: keyboard/buttons pass through untouched; raw mouse deltas only check whether the
+// cursor is sitting on the bottom edge and being pushed downward (Go is below the MSI screen).
+// Mode GO: keyboard, buttons and wheel are swallowed and queued; raw mouse deltas are queued as
+// relative moves and the MSI cursor stays parked in the middle of the screen.
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+
+#include <windows.h>
+#include <timeapi.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifndef DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+#define DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 ((DPI_AWARENESS_CONTEXT)-4)
+#endif
+
+// Wire constants (must match protocol/wire.blood).
+enum {
+    GI_EV_KEY_DOWN = 1,
+    GI_EV_KEY_UP = 2,
+    GI_EV_MOUSE_REL = 4,
+    GI_EV_BUTTON_DOWN = 5,
+    GI_EV_BUTTON_UP = 6,
+    GI_EV_WHEEL = 7,
+};
+
+enum {
+    GI_KEY_EXTENDED = 1,
+    GI_WHEEL_HORIZONTAL = 1,
+};
+
+enum {
+    GI_BTN_LEFT = 1,
+    GI_BTN_RIGHT = 2,
+    GI_BTN_MIDDLE = 3,
+    GI_BTN_X1 = 4,
+    GI_BTN_X2 = 5,
+};
+
+// Events only the shim emits; consumed by sender/main.blood.
+enum {
+    GI_RAW_EDGE_ENTER = 0xF0,
+    GI_RAW_FORCE_LOCAL = 0xF1,
+};
+
+#define GI_RING_CAP 8192u
+#define GI_RING_MASK (GI_RING_CAP - 1u)
+
+static volatile LONG g_head = 0;
+static volatile LONG g_tail = 0;
+static uint64_t g_ring[GI_RING_CAP];
+static volatile LONG g_mode = 0; // 0 = LOCAL, 1 = GO
+
+static HANDLE g_thread = NULL;
+static HANDLE g_ready = NULL;
+static DWORD g_tid = 0;
+static HHOOK g_keyboard_hook = NULL;
+static HHOOK g_mouse_hook = NULL;
+static HWND g_sink = NULL;
+static int g_screen_w = 0;
+static int g_screen_h = 0;
+static int g_hotkey_down = 0;
+static int g_abs_valid = 0;
+static int g_abs_x = 0;
+static int g_abs_y = 0;
+
+static uint64_t pack_ev(uint32_t kind, uint32_t flags, uint32_t a, uint32_t b, uint32_t r) {
+    return (uint64_t)(kind & 0xFFu)
+        | ((uint64_t)(flags & 0xFFu) << 8)
+        | ((uint64_t)(a & 0xFFFFu) << 16)
+        | ((uint64_t)(b & 0xFFFFu) << 32)
+        | ((uint64_t)(r & 0xFFFFu) << 48);
+}
+
+static void push_ev(uint64_t v) {
+    LONG tail = g_tail;
+    LONG next = (tail + 1) & (LONG)GI_RING_MASK;
+    if (next == g_head) {
+        return; // full: drop the newest event rather than overwrite
+    }
+    g_ring[tail] = v;
+    MemoryBarrier();
+    g_tail = next;
+}
+
+static int mode_is_go(void) {
+    return InterlockedCompareExchange(&g_mode, 0, 0) == 1;
+}
+
+static void ensure_dpi_aware(void) {
+    static int done = 0;
+    if (done) {
+        return;
+    }
+    done = 1;
+    if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+        SetProcessDPIAware();
+    }
+    g_screen_w = GetSystemMetrics(SM_CXSCREEN);
+    g_screen_h = GetSystemMetrics(SM_CYSCREEN);
+}
+
+static int16_t clamp_i16(int v) {
+    if (v > 32767) {
+        return (int16_t)32767;
+    }
+    if (v < -32768) {
+        return (int16_t)-32768;
+    }
+    return (int16_t)v;
+}
+
+static void handle_raw_mouse(const RAWMOUSE *m) {
+    int dx = 0;
+    int dy = 0;
+
+    if (m->usFlags & MOUSE_MOVE_ABSOLUTE) {
+        int px;
+        int py;
+        if (m->usFlags & MOUSE_VIRTUAL_DESKTOP) {
+            int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            px = vx + (int)(((int64_t)m->lLastX * (int64_t)(vw > 1 ? vw - 1 : 1)) / 65535);
+            py = vy + (int)(((int64_t)m->lLastY * (int64_t)(vh > 1 ? vh - 1 : 1)) / 65535);
+        } else {
+            px = (int)(((int64_t)m->lLastX * (int64_t)(g_screen_w > 1 ? g_screen_w - 1 : 1)) / 65535);
+            py = (int)(((int64_t)m->lLastY * (int64_t)(g_screen_h > 1 ? g_screen_h - 1 : 1)) / 65535);
+        }
+        if (!g_abs_valid) {
+            g_abs_x = px;
+            g_abs_y = py;
+            g_abs_valid = 1;
+            return;
+        }
+        dx = px - g_abs_x;
+        dy = py - g_abs_y;
+        g_abs_x = px;
+        g_abs_y = py;
+    } else {
+        g_abs_valid = 0;
+        dx = (int)m->lLastX;
+        dy = (int)m->lLastY;
+    }
+
+    if (dx == 0 && dy == 0) {
+        return;
+    }
+
+    if (mode_is_go()) {
+        int16_t cx = clamp_i16(dx);
+        int16_t cy = clamp_i16(dy);
+        push_ev(pack_ev(GI_EV_MOUSE_REL, 0, (uint16_t)cx, (uint16_t)cy, 0));
+        return;
+    }
+
+    // LOCAL: only a downward push while the cursor sits on the bottom edge enters Go.
+    if (dy > 0 && g_screen_h > 0) {
+        POINT pt;
+        if (GetCursorPos(&pt) && pt.y >= g_screen_h - 1) {
+            push_ev(pack_ev(GI_RAW_EDGE_ENTER, 0, (uint32_t)(uint16_t)pt.x, (uint32_t)(uint16_t)pt.y, 0));
+        }
+    }
+}
+
+static LRESULT CALLBACK sink_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_INPUT) {
+        RAWINPUT ri;
+        UINT size = (UINT)sizeof(ri);
+        if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &ri, &size, (UINT)sizeof(RAWINPUTHEADER)) != (UINT)-1
+            && ri.header.dwType == RIM_TYPEMOUSE) {
+            handle_raw_mouse(&ri.data.mouse);
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK keyboard_proc(int nCode, WPARAM wp, LPARAM lp) {
+    if (nCode == HC_ACTION) {
+        const KBDLLHOOKSTRUCT *k = (const KBDLLHOOKSTRUCT *)lp;
+        if ((k->flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) == 0) {
+            int down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
+            int up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
+            if (k->vkCode == VK_F9 && (down || up)) {
+                if (down) {
+                    int ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                    int alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                    if (ctrl && alt) {
+                        g_hotkey_down = 1;
+                        push_ev(pack_ev(GI_RAW_FORCE_LOCAL, 0, 0, 0, 0));
+                        return 1;
+                    }
+                } else if (g_hotkey_down) {
+                    g_hotkey_down = 0;
+                    return 1;
+                }
+            }
+            if (mode_is_go() && (down || up)) {
+                uint32_t scan = (uint32_t)(k->scanCode & 0xFF);
+                uint32_t ext = (k->flags & LLKHF_EXTENDED) ? GI_KEY_EXTENDED : 0;
+                push_ev(pack_ev(down ? GI_EV_KEY_DOWN : GI_EV_KEY_UP, ext, scan, 0, 0));
+                return 1;
+            }
+        } else if (mode_is_go()) {
+            return 1;
+        }
+    }
+    return CallNextHookEx(NULL, nCode, wp, lp);
+}
+
+static LRESULT CALLBACK mouse_proc(int nCode, WPARAM wp, LPARAM lp) {
+    if (nCode == HC_ACTION) {
+        const MSLLHOOKSTRUCT *m = (const MSLLHOOKSTRUCT *)lp;
+        if ((m->flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0) {
+            return mode_is_go() ? 1 : CallNextHookEx(NULL, nCode, wp, lp);
+        }
+        int go = mode_is_go();
+        switch (wp) {
+            case WM_MOUSEMOVE:
+                if (go) {
+                    return 1;
+                }
+                break;
+            case WM_LBUTTONDOWN:
+            case WM_LBUTTONUP:
+            case WM_RBUTTONDOWN:
+            case WM_RBUTTONUP:
+            case WM_MBUTTONDOWN:
+            case WM_MBUTTONUP: {
+                if (!go) {
+                    break;
+                }
+                int down = (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN);
+                uint32_t button = (wp == WM_LBUTTONDOWN || wp == WM_LBUTTONUP) ? GI_BTN_LEFT
+                    : (wp == WM_RBUTTONDOWN || wp == WM_RBUTTONUP) ? GI_BTN_RIGHT
+                    : GI_BTN_MIDDLE;
+                push_ev(pack_ev(down ? GI_EV_BUTTON_DOWN : GI_EV_BUTTON_UP, 0, button, 0, 0));
+                return 1;
+            }
+            case WM_XBUTTONDOWN:
+            case WM_XBUTTONUP: {
+                if (!go) {
+                    break;
+                }
+                int down = (wp == WM_XBUTTONDOWN);
+                uint32_t button = (HIWORD(m->mouseData) == XBUTTON1) ? GI_BTN_X1 : GI_BTN_X2;
+                push_ev(pack_ev(down ? GI_EV_BUTTON_DOWN : GI_EV_BUTTON_UP, 0, button, 0, 0));
+                return 1;
+            }
+            case WM_MOUSEWHEEL:
+            case WM_MOUSEHWHEEL: {
+                if (!go) {
+                    break;
+                }
+                int16_t delta = (int16_t)HIWORD(m->mouseData);
+                uint32_t flags = (wp == WM_MOUSEHWHEEL) ? GI_WHEEL_HORIZONTAL : 0;
+                push_ev(pack_ev(GI_EV_WHEEL, flags, (uint16_t)delta, 0, 0));
+                return 1;
+            }
+            default:
+                break;
+        }
+    }
+    return CallNextHookEx(NULL, nCode, wp, lp);
+}
+
+static DWORD WINAPI hook_thread(LPVOID unused) {
+    (void)unused;
+    HINSTANCE inst = GetModuleHandleW(NULL);
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = (UINT)sizeof(wc);
+    wc.lpfnWndProc = sink_proc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"GoInputRawSink";
+    RegisterClassExW(&wc);
+
+    g_sink = CreateWindowExW(0, L"GoInputRawSink", L"GoInputRawSink", WS_OVERLAPPED,
+                             0, 0, 1, 1, NULL, NULL, inst, NULL);
+    if (g_sink == NULL) {
+        SetEvent(g_ready);
+        return 1;
+    }
+
+    RAWINPUTDEVICE rid;
+    rid.usUsagePage = 0x01;
+    rid.usUsage = 0x02; // mouse
+    rid.dwFlags = RIDEV_INPUTSINK;
+    rid.hwndTarget = g_sink;
+    RegisterRawInputDevices(&rid, 1, (UINT)sizeof(rid));
+
+    g_keyboard_hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc, inst, 0);
+    g_mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, mouse_proc, inst, 0);
+    if (g_keyboard_hook == NULL || g_mouse_hook == NULL) {
+        if (g_keyboard_hook != NULL) {
+            UnhookWindowsHookEx(g_keyboard_hook);
+            g_keyboard_hook = NULL;
+        }
+        if (g_mouse_hook != NULL) {
+            UnhookWindowsHookEx(g_mouse_hook);
+            g_mouse_hook = NULL;
+        }
+        DestroyWindow(g_sink);
+        g_sink = NULL;
+        SetEvent(g_ready);
+        return 2;
+    }
+
+    SetEvent(g_ready);
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    UnhookWindowsHookEx(g_keyboard_hook);
+    UnhookWindowsHookEx(g_mouse_hook);
+    g_keyboard_hook = NULL;
+    g_mouse_hook = NULL;
+    DestroyWindow(g_sink);
+    g_sink = NULL;
+    return 0;
+}
+
+// Start the hook thread. Returns 1 once hooks and raw input are installed, 0 on failure.
+int32_t gi_sender_start(void) {
+    if (g_thread != NULL) {
+        return 1;
+    }
+    ensure_dpi_aware();
+    // 1 ms Sleep granularity for the Blood main loop (batches flush every 8 ms).
+    (void)timeBeginPeriod(1);
+    InterlockedExchange(&g_head, 0);
+    InterlockedExchange(&g_tail, 0);
+    InterlockedExchange(&g_mode, 0);
+    g_hotkey_down = 0;
+    g_abs_valid = 0;
+    g_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (g_ready == NULL) {
+        return 0;
+    }
+    g_thread = CreateThread(NULL, 0, hook_thread, 0, 0, &g_tid);
+    if (g_thread == NULL) {
+        CloseHandle(g_ready);
+        g_ready = NULL;
+        return 0;
+    }
+    DWORD waited = WaitForSingleObject(g_ready, 3000);
+    int ok = (waited == WAIT_OBJECT_0 && g_keyboard_hook != NULL && g_mouse_hook != NULL);
+    if (!ok) {
+        if (g_tid != 0) {
+            PostThreadMessageW(g_tid, WM_QUIT, 0, 0);
+        }
+        WaitForSingleObject(g_thread, 1000);
+        CloseHandle(g_thread);
+        g_thread = NULL;
+        CloseHandle(g_ready);
+        g_ready = NULL;
+        g_tid = 0;
+        return 0;
+    }
+    return 1;
+}
+
+void gi_sender_stop(void) {
+    if (g_thread == NULL) {
+        return;
+    }
+    PostThreadMessageW(g_tid, WM_QUIT, 0, 0);
+    WaitForSingleObject(g_thread, 2000);
+    CloseHandle(g_thread);
+    g_thread = NULL;
+    if (g_ready != NULL) {
+        CloseHandle(g_ready);
+        g_ready = NULL;
+    }
+    g_tid = 0;
+    InterlockedExchange(&g_mode, 0);
+    (void)timeEndPeriod(1);
+}
+
+
+// Packed screen size: low 32 bits width, high 32 bits height (physical pixels).
+uint64_t gi_sender_screen(void) {
+    ensure_dpi_aware();
+    return ((uint64_t)(uint32_t)g_screen_h << 32) | (uint64_t)(uint32_t)g_screen_w;
+}
+
+// Enter Go mode: park the local cursor in the middle of the MSI screen and start swallowing.
+uint32_t gi_sender_enter_go(void) {
+    ensure_dpi_aware();
+    InterlockedExchange(&g_mode, 1);
+    int w = g_screen_w > 0 ? g_screen_w : 1;
+    int h = g_screen_h > 0 ? g_screen_h : 1;
+    SetCursorPos(w / 2, h / 2);
+    return 0;
+}
+
+// Leave Go mode: warp the cursor to the bottom edge at the normalized x, then pass input through.
+uint32_t gi_sender_enter_local(uint32_t nx) {
+    ensure_dpi_aware();
+    if (nx > 65535u) {
+        nx = 65535u;
+    }
+    InterlockedExchange(&g_mode, 0);
+    int w = g_screen_w > 0 ? g_screen_w : 1;
+    int h = g_screen_h > 0 ? g_screen_h : 1;
+    int px = (int)(((uint64_t)nx * (uint64_t)(w - 1)) / 65535u);
+    SetCursorPos(px, h - 1);
+    g_abs_valid = 0;
+    return 0;
+}
+
+// Pop one folded event; 0 when the ring is empty. Special kinds: 0xF0 edge-enter, 0xF1 force-local.
+uint64_t gi_sender_next_event(void) {
+    LONG head = g_head;
+    MemoryBarrier();
+    if (head == g_tail) {
+        return 0;
+    }
+    uint64_t v = g_ring[head];
+    MemoryBarrier();
+    g_head = (head + 1) & (LONG)GI_RING_MASK;
+    return v;
+}
