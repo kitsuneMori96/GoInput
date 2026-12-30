@@ -28,6 +28,7 @@ shareable extern service SenderWin {
     fn enter_local(nx: u32) -> u32 = "gi_sender_enter_local"
     fn next_event() -> u64 = "gi_sender_next_event"
     fn mouse_speed() -> i32 = "gi_sender_mouse_speed"
+    fn mouse_config() -> u64 = "gi_sender_mouse_config"
     fn poll_command() -> u8 = "gi_sender_poll_command"
     fn tailscale_peers(mut out: [u32]) -> i32 = "gi_sender_tailscale_peers"
 }
@@ -113,20 +114,117 @@ pub fn edge_enter_normalized(coord_px: u16, msi_height: u32) -> u16 {
     protocol.normalize_axis(coord_px.to_u64(), msi_height.to_u64())
 }
 
-/// Windows pointer speed slider (SPI_GETMOUSESPEED, 1..20) as a sensitivity factor over 32.
-/// Same public mapping Windows uses for raw mouse counts; out-of-range values fall back to the
-/// neutral 10/20 -> 1:1 factor. The sender integrates pointer position with this factor so the
-/// Go cursor is authoritative and does not depend on Go-side pointer settings or acceleration.
-pub fn pointer_factor_32(speed: i32) -> i64 {
-    let table = [
-        1i64, 2i64, 4i64, 8i64, 12i64, 16i64, 20i64, 24i64, 28i64, 32i64,
-        40i64, 48i64, 56i64, 64i64, 72i64, 80i64, 88i64, 96i64, 104i64, 112i64,
-    ]
-    if speed < 1i32 || speed > 20i32 {
-        return 32i64
+/// Windows pointer speed slider (SPI_GETMOUSESPEED, 1..20) as a velocity factor when Enhance
+/// Pointer Precision is off. This is the same table Windows uses for the slider (1.0 at 10).
+pub fn ballistics_slider_factor(speed: i32) -> f64 {
+    let s = if speed < 1i32 || speed > 20i32 { 10i32 } else { speed }
+    if s <= 2i32 {
+        s.to_f64() / 32.0f64
+    } else if s <= 10i32 {
+        (s - 2i32).to_f64() / 8.0f64
+    } else {
+        (s - 6i32).to_f64() / 4.0f64
     }
-    let idx = (speed - 1i32).to_u64()
-    table[idx]
+}
+
+/// Per-session Windows pointer ballistics state. Windows applies this once per raw mouse report:
+/// a speed-dependent gain from its SmoothMouse curve (or the slider factor when EPP is off), a
+/// per-axis remainder carried toward zero, and segment-transition averaging when speeding up
+/// across a curve knee. The sender mirrors it so the authoritative Go position follows the same
+/// path the MSI cursor would have taken locally.
+@derive(Copy)
+struct Ballistics {
+    epp: bool
+    k: f64
+    off_gain: f64
+    prev_seg: i64
+    rem_x: f64
+    rem_y: f64
+}
+
+@derive(Copy)
+struct PixelDelta {
+    x: i64
+    y: i64
+}
+
+/// Build the ballistics table for MSI settings. `speed` is SPI_GETMOUSESPEED (1..20), `dpi` is
+/// the MSI system DPI (96, 120, 144, ...). Windows 8+ curve constants; Windows 10 1709+ also
+/// applies the display scale to EPP-off movement.
+pub fn ballistics_init(epp: bool, speed: i32, dpi: u32) -> Ballistics {
+    let s = if speed < 1i32 || speed > 20i32 { 10i32 } else { speed }
+    let d = if dpi < 96u32 { 96u32 } else { dpi }
+    let sf = s.to_f64() / 10.0f64
+    let df = d.to_f64()
+    let k = if epp { (df / 120.0f64) * sf } else { 0.0f64 }
+    let off_gain = if epp {
+        0.0f64
+    } else {
+        ballistics_slider_factor(s) * (df / 96.0f64)
+    }
+    Ballistics { epp: epp, k: k, off_gain: off_gain, prev_seg: 0i64, rem_x: 0.0f64, rem_y: 0.0f64 }
+}
+
+pub fn ballistics_reset(mut b: Ballistics) {
+    b.prev_seg = 0i64
+    b.rem_x = 0.0f64
+    b.rem_y = 0.0f64
+}
+
+/// Windows 8/8.1/10 default SmoothMouse curve: X in counts/packet (3.5 * registry X), Y in
+/// pixels/packet at 100% scale and slider 10. See the default registry curves (16.16 fixed).
+fn ballistics_segment_gain(seg: i64, m: f64, k: f64) -> f64 {
+    let xs = [0.0f64, 1.505028f64, 4.375f64, 13.5100035f64, 140.0f64]
+    let ys = [0.0f64, 1.070267f64, 4.140625f64, 18.984375f64, 443.75f64]
+    let i = seg.to_u64()
+    let x0 = xs[i]
+    let x1 = xs[i + 1u64]
+    let y0 = ys[i] * k
+    let y1 = ys[i + 1u64] * k
+    let slope = (y1 - y0) / (x1 - x0)
+    slope + (y0 - slope * x0) / m
+}
+
+/// Apply one raw report (dx, dy counts) and return the integer pixel movement for that report.
+pub fn ballistics_move(mut b: Ballistics, dx: i64, dy: i64) -> PixelDelta {
+    let ax = if dx < 0i64 { -dx } else { dx }
+    let ay = if dy < 0i64 { -dy } else { dy }
+    let m = if ax >= ay {
+        ax.to_f64() + ay.to_f64() / 2.0f64
+    } else {
+        ay.to_f64() + ax.to_f64() / 2.0f64
+    }
+    let gain = if !b.epp {
+        b.off_gain
+    } else if m <= 0.0f64 {
+        b.prev_seg = 0i64
+        0.0f64
+    } else {
+        let seg = if m >= 140.0f64 {
+            3i64
+        } else if m >= 13.5100035f64 {
+            2i64
+        } else if m >= 4.375f64 {
+            1i64
+        } else {
+            0i64
+        }
+        let g0 = ballistics_segment_gain(seg, m, b.k)
+        let g = if seg > b.prev_seg {
+            (g0 + ballistics_segment_gain(b.prev_seg, m, b.k)) / 2.0f64
+        } else {
+            g0
+        }
+        b.prev_seg = seg
+        g
+    }
+    let vx = dx.to_f64() * gain + b.rem_x
+    let vy = dy.to_f64() * gain + b.rem_y
+    let ox = vx.to_i64()
+    let oy = vy.to_i64()
+    b.rem_x = vx - ox.to_f64()
+    b.rem_y = vy - oy.to_f64()
+    PixelDelta { x: ox, y: oy }
 }
 
 /// Sign-extend a 16-bit wire delta (stored in an unsigned field) to a signed 64-bit value.

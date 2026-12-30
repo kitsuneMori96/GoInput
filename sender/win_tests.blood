@@ -80,12 +80,61 @@ test "right edge entry keeps vertical proportion" {
     assert edge_enter_normalized(539u16, 1080u32) == 32737u16
 }
 
-test "pointer speed maps to the Windows sensitivity factor" {
-    assert pointer_factor_32(6i32) == 16i64
-    assert pointer_factor_32(10i32) == 32i64
-    assert pointer_factor_32(20i32) == 112i64
-    assert pointer_factor_32(0i32) == 32i64
-    assert pointer_factor_32(99i32) == 32i64
+test "pointer speed maps to the Windows slider factor" {
+    assert ballistics_slider_factor(1i32) == 0.03125f64
+    assert ballistics_slider_factor(2i32) == 0.0625f64
+    assert ballistics_slider_factor(6i32) == 0.5f64
+    assert ballistics_slider_factor(10i32) == 1.0f64
+    assert ballistics_slider_factor(20i32) == 3.5f64
+    assert ballistics_slider_factor(0i32) == 1.0f64
+    assert ballistics_slider_factor(99i32) == 1.0f64
+}
+
+test "ballistics EPP off applies slider and display scale with remainder carry" {
+    // slider 6 = 0.5, DPI 120 = 125% -> 0.625 physical px per count.
+    let b = ballistics_init(false, 6i32, 120u32)
+    let d1 = ballistics_move(mut b, 8i64, 0i64)
+    assert d1.x == 5i64
+    assert d1.y == 0i64
+    // Negative movement truncates toward zero and keeps the fractional remainder.
+    let d2 = ballistics_move(mut b, -4i64, 0i64)
+    assert d2.x == -2i64
+    let d3 = ballistics_move(mut b, 0i64, 8i64)
+    assert d3.y == 5i64
+}
+
+test "ballistics EPP on follows the Windows curve and carries subpixel remainder" {
+    // Slider 10, DPI 96 -> k = 0.8; the default curve gives 355 px for 140 counts/packet.
+    let b = ballistics_init(true, 10i32, 96u32)
+    let warm = ballistics_move(mut b, 140i64, 0i64)
+    // First packet speeds up from segment 0 into segment 3: averaged, so less than steady state.
+    assert warm.x < 355i64
+    let steady = ballistics_move(mut b, 140i64, 0i64)
+    assert steady.x >= 354i64
+    assert steady.x <= 355i64
+    // 1 count/packet starts at 0.569 px; the remainder makes three packets sum to 2 px.
+    let c = ballistics_init(true, 10i32, 96u32)
+    let a1 = ballistics_move(mut c, 1i64, 0i64)
+    let a2 = ballistics_move(mut c, 1i64, 0i64)
+    let a3 = ballistics_move(mut c, 1i64, 0i64)
+    assert a1.x == 0i64
+    assert a2.x == 1i64
+    assert a3.x == 0i64
+    assert a1.x + a2.x + a3.x == 1i64
+}
+
+test "ballistics scales with sensitivity and DPI, averaging across an upward knee" {
+    // Slider 6, DPI 120: k = 0.6; steady 140 counts -> 443.75 * 0.6 = 266.25 px.
+    let b = ballistics_init(true, 6i32, 120u32)
+    let _ = ballistics_move(mut b, 140i64, 0i64)
+    let steady = ballistics_move(mut b, 140i64, 0i64)
+    assert steady.x >= 265i64
+    assert steady.x <= 267i64
+    // Speeding up from segment 0 into segment 3 on the first 35-count packet is damped.
+    let c = ballistics_init(true, 10i32, 96u32)
+    let first = ballistics_move(mut c, 35i64, 0i64)
+    let second = ballistics_move(mut c, 35i64, 0i64)
+    assert first.x < second.x
 }
 
 test "fixed-point pointer position maps to and from normalized coordinates" {

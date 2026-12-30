@@ -527,8 +527,8 @@ void gi_sender_stop(void) {
 }
 
 
-// MSI pointer speed slider value (SPI_GETMOUSESPEED, 1..20); 0 when unavailable. Sent in Hello
-// so the Go agent can temporarily match the MSI pointer speed while focused.
+// MSI pointer speed slider value (SPI_GETMOUSESPEED, 1..20); 0 when unavailable. Kept in Hello
+// for wire compatibility; v3 pointer positions are integrated by the sender.
 int32_t gi_sender_mouse_speed(void) {
     int speed = 0;
     if (!SystemParametersInfoW(SPI_GETMOUSESPEED, 0, &speed, 0)) {
@@ -538,6 +538,52 @@ int32_t gi_sender_mouse_speed(void) {
         return 0;
     }
     return (int32_t)speed;
+}
+
+// Read HKCU\Control Panel\Mouse\MouseSpeed (REG_SZ "0"/"1" or REG_DWORD). Some Windows builds
+// report all-zero values from SPI_GETMOUSE even while the registry has Enhance Pointer
+// Precision enabled, so this is the fallback for the acceleration flag.
+static int reg_mouse_speed(void) {
+    wchar_t buf[32];
+    DWORD cb = sizeof(buf);
+    DWORD type = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Mouse", L"MouseSpeed",
+                     RRF_RT_REG_SZ | RRF_RT_REG_DWORD, &type, buf, &cb) != ERROR_SUCCESS) {
+        return 1;
+    }
+    if (type == REG_DWORD) {
+        return (int)*(const DWORD *)buf;
+    }
+    int v = 0;
+    DWORD digits = cb / sizeof(wchar_t);
+    for (DWORD i = 0; i < digits && buf[i] >= L'0' && buf[i] <= L'9'; i++) {
+        v = v * 10 + (int)(buf[i] - L'0');
+    }
+    return v;
+}
+
+// Packed MSI pointer configuration for the sender-side Windows ballistics integrator:
+//   bits 0..15  sensitivity 1..20 (default 10)
+//   bit  16     Enhance Pointer Precision enabled
+//   bits 32..63 system DPI (>= 96, default 96)
+uint64_t gi_sender_mouse_config(void) {
+    ensure_dpi_aware();
+    int speed = 0;
+    if (!SystemParametersInfoW(SPI_GETMOUSESPEED, 0, &speed, 0) || speed < 1 || speed > 20) {
+        speed = 10;
+    }
+    int accel[3] = {0, 0, 0};
+    uint64_t epp = 0;
+    if (SystemParametersInfoW(SPI_GETMOUSE, 0, accel, 0) && (accel[0] || accel[1] || accel[2])) {
+        epp = accel[2] != 0 ? 1u : 0u;
+    } else {
+        epp = reg_mouse_speed() != 0 ? 1u : 0u;
+    }
+    UINT dpi = GetDpiForSystem();
+    if (dpi < 96u) {
+        dpi = 96u;
+    }
+    return ((uint64_t)dpi << 32) | (epp << 16) | (uint64_t)(uint32_t)speed;
 }
 
 // Packed screen size: low 32 bits width, high 32 bits height (physical pixels).

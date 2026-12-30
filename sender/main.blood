@@ -249,7 +249,11 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64, mut pause: Pause
         log_line("sender: cannot read MSI screen size\n")
         return 0u8
     }
-    log_line("connected go=${geometry.width}x${geometry.height} msi=${msi_w}x${msi_h} msi_speed=${msi_speed}\n")
+    let mouse_cfg = SenderWin.mouse_config()
+    let mouse_speed = (mouse_cfg & 0xFFFFu64).to_i32()
+    let mouse_epp = ((mouse_cfg >> 16u64) & 0xFFu64) != 0u64
+    let mouse_dpi = ((mouse_cfg >> 32u64) & 0xFFFFFFFFu64).to_u32()
+    log_line("connected go=${geometry.width}x${geometry.height} msi=${msi_w}x${msi_h} msi_speed=${msi_speed} epp=${mouse_epp} dpi=${mouse_dpi}\n")
 
     // Drop anything captured before or during the handshake so a stale bottom-edge push cannot
     // teleport into Go right after connecting.
@@ -273,7 +277,7 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64, mut pause: Pause
     let go_h = geometry.height.to_i64()
     let max_gx = if go_w > 1i64 { (go_w - 1i64) * 256i64 } else { 0i64 }
     let max_gy = if go_h > 1i64 { (go_h - 1i64) * 256i64 } else { 0i64 }
-    let pointer_factor = pointer_factor_32(msi_speed)
+    let ballistics = ballistics_init(mouse_epp, mouse_speed, mouse_dpi)
     let gx = 0i64
     let gy = 0i64
     let batch: Vec<protocol.Event> = []
@@ -412,6 +416,7 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64, mut pause: Pause
                         break
                     }
                     batch.clear()
+                    ballistics_reset(mut ballistics)
                     gx = 0i64
                     gy = fp_from_norm(ny, max_gy)
                     let _ = SenderWin.enter_go()
@@ -423,12 +428,14 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64, mut pause: Pause
                 let ev = decode_event(v)
                 let pushed = true
                 if ev.kind == protocol.EV_MOUSE_REL {
-                    // Raw counts -> fixed-point Go pixels using the MSI sensitivity slider. The
-                    // Go cursor is then positioned absolutely, independent of Go acceleration.
+                    // Apply Windows pointer ballistics once per raw report, exactly as the MSI
+                    // cursor would move locally (EPP curve, sensitivity, DPI, subpixel remainder),
+                    // then integrate the resulting whole-pixel delta into the Go position.
                     let dx = signed16(ev.a)
                     let dy = signed16(ev.b)
-                    gx += dx * pointer_factor * 8i64
-                    gy += dy * pointer_factor * 8i64
+                    let delta = ballistics_move(mut ballistics, dx, dy)
+                    gx += delta.x * 256i64
+                    gy += delta.y * 256i64
                     if gy < 0i64 {
                         gy = 0i64
                     } else if gy > max_gy {
