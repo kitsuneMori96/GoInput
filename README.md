@@ -19,7 +19,7 @@
   - 单线程阻塞 accept → recv，同一时间只服务一个连接。校验 Hello 的 token 后回 Welcome（屏幕物理像素尺寸、DPI、会话号；PerMonitorV2）。
   - Focus(enter)：按 Hello 可选字段中的发送端指针速度（`SPI_GETMOUSESPEED`），在内存中设置接收端指针速度（`SPI_SETMOUSESPEED`，不写注册表），并把接收端光标放到左边缘对应 y。
   - Focus(cancel) / Leave / 断线 / 看门狗 / 退出：释放所有已按下的键和按钮，恢复接收端指针速度，并把接收端光标停到屏幕右下角。
-  - Input：每批只调用一次 `SendInput`；滚轮使用有符号增量本身（±120 为一格），横向滚轮同理；批次内的相对移动把光标推出屏幕左边缘时，自动释放按键并回 `Leave`（带归一化 y）。Input 批次本身不再逐帧回 `Pong`，只有 `Ping` 才回 `Pong`，以减少一半的数据包。
+  - Input：每批只调用一次 `SendInput`；滚轮使用有符号增量本身（±120 为一格），横向滚轮同理；批次内的相对移动把光标推出屏幕左边缘时，自动释放按键并回 `Pong` + `Leave`（带归一化 y）。
   - 看门狗：socket `SO_RCVTIMEO=2.5s`，静默超时即断开并释放输入。
   - 局域网发现：同一端口号（默认 UDP 34567）上由后台线程应答 `Discover`，返回 `Announce`；无状态，不影响 TCP 会话。
 - `sender/`：发送端入口 `sender.main`；`sender/win/capture_win.c` 为 Win32 采集 shim，`sender/win.blood` 为绑定与纯函数辅助。
@@ -28,7 +28,7 @@
   - 发送端光标碰到右边缘并继续向右推 → 进入接收端左边缘（y 按比例映射），发送端光标保持最后位置；在接收端左边缘继续向左推 → 接收端回 `Leave` → 发送端光标回到发送端右边缘对应 y。
   - 发送端在 Hello 末尾附带自身指针速度，接收端在 Focus 期间套用相同速度。
   - `Ctrl+Alt+F9` 强制回到发送端。程序退出（含 `--seconds` 到时）会自动取消 Focus 并把光标放回。
-  - 批量策略：鼠标移动每 4ms 合包 flush；按键/按钮/滚轮在本轮事件排空后立即随同一帧发出；连续 `MouseAbs` 合并，`MouseRel` 不合并；每帧最多 256 个事件；主循环用事件唤醒（有新采集事件或控制台命令立即处理，空闲时最多等 1ms 轮询 socket/心跳）；空闲每 500ms 发 `Ping`；2.5s 无回包判定失联并回到 LOCAL；断线后按 1/2/5/10/30s 退避重连；重连期间丢弃陈旧输入。
+  - 批量策略：每 8ms 或遇到按键/按钮/滚轮立即 flush；连续 `MouseAbs` 合并，`MouseRel` 不合并；每帧最多 256 个事件；空闲每 500ms 发 `Ping`；2.5s 无回包判定失联并回到 LOCAL；断线后按 1/2/5/10/30s 退避重连；重连期间丢弃陈旧输入。
 - `scripts/build.ps1`：check / test / lint / build 任务。
 
 ## 构建

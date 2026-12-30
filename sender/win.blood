@@ -29,7 +29,6 @@ shareable extern service SenderWin {
     fn next_event() -> u64 = "gi_sender_next_event"
     fn mouse_speed() -> i32 = "gi_sender_mouse_speed"
     fn poll_command() -> u8 = "gi_sender_poll_command"
-    fn wait_event(ms: u32) = "gi_sender_wait"
     fn tailscale_peers(mut out: [u32]) -> i32 = "gi_sender_tailscale_peers"
 }
 

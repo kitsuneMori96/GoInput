@@ -173,6 +173,7 @@ fn handle_frame(fd: std.os.Fd, h: protocol.Header, payload: [u8], token: str, lo
                     st.focused = false
                     let ny = protocol.normalize_axis(cy, st.height.to_u64())
                     let sent = try {
+                        send_pong(fd, h.seq)?
                         send_leave(fd, h.seq, ny)?
                         true
                     } catch {
@@ -189,9 +190,12 @@ fn handle_frame(fd: std.os.Fd, h: protocol.Header, payload: [u8], token: str, lo
                     }
                 }
             }
-            // No Pong per Input batch: the sender only matches Pong against its Ping seq. Keeping
-            // the return path silent halves packets and syscalls at high mouse report rates.
-            true
+            try {
+                send_pong(fd, h.seq)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
         }
         protocol.KIND_PING => {
             if !st.authed {
@@ -218,7 +222,7 @@ fn decode_point(payload: [u8]) -> Option<protocol.Point> {
 }
 
 fn tune_socket(fd: std.os.Fd, log: bool) needs { std.os.Libc, std.sys.Stdio } {
-    // Nagle off keeps 4 ms mouse batches from waiting on delayed ACKs; SO_RCVTIMEO is the
+    // Nagle off keeps 8 ms mouse batches from waiting on delayed ACKs; SO_RCVTIMEO is the
     // watchdog: a silent sender makes the blocking recv fail and the session releases input.
     let nodelay_ok = try {
         std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1i32)?

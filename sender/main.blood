@@ -18,7 +18,7 @@ pub const DEFAULT_ADDR: str = ""
 pub const DISCOVER_PORT: u16 = 34567u16
 const DISCOVER_WAIT_MS: u64 = 450u64
 const CONNECT_TIMEOUT_SEC: i64 = 3i64
-const FLUSH_MS: u64 = 4u64
+const FLUSH_MS: u64 = 8u64
 const HEARTBEAT_MS: u64 = 500u64
 const DEAD_MS: u64 = 2500u64
 const MAX_EVENTS_PER_LOOP: u64 = 2048u64
@@ -360,9 +360,7 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64, mut pause: Pause
         }
 
         // 1. Drain captured events. A ring of 8192 slots absorbs hook bursts; the budget keeps
-        //    network and flush latency bounded even under a flood. Key/button/wheel events set
-        //    `immediate_flush` so the whole drain is sent as one frame right after this loop.
-        let immediate_flush = false
+        //    network and flush latency bounded even under a flood.
         let budget = 0u64
         while budget < MAX_EVENTS_PER_LOOP {
             let v = SenderWin.next_event()
@@ -419,10 +417,7 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64, mut pause: Pause
                     || ev.kind == protocol.EV_BUTTON_DOWN
                     || ev.kind == protocol.EV_BUTTON_UP
                     || ev.kind == protocol.EV_WHEEL
-                if immediate {
-                    immediate_flush = true
-                }
-                if batch.len() >= protocol.MAX_EVENTS {
+                if immediate || batch.len() >= protocol.MAX_EVENTS {
                     seq += 1u32
                     let ok_send = try {
                         send_input(fd, seq, batch.view_of())?
@@ -437,7 +432,6 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64, mut pause: Pause
                     }
                     frames_total += 1u64
                     batch.clear()
-                    immediate_flush = false
                     last_sent_ms = t_before
                     last_flush_ms = t_before
                 }
@@ -447,11 +441,9 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64, mut pause: Pause
             break
         }
 
-        // 2. Flush the drain's batch: immediately for key/button/wheel activity, otherwise on the
-        //    mouse-motion batch timer.
+        // 2. Flush accumulated mouse motion on the batch timer.
         let t_flush = clock.elapsed_ms()
-        let due = immediate_flush || t_flush - last_flush_ms >= FLUSH_MS
-        if mode == MODE_GO && batch.len() > 0u64 && due {
+        if mode == MODE_GO && batch.len() > 0u64 && t_flush - last_flush_ms >= FLUSH_MS {
             seq += 1u32
             let ok_send = try {
                 send_input(fd, seq, batch.view_of())?
@@ -581,9 +573,7 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64, mut pause: Pause
             break
         }
 
-        // Wake immediately on a newly captured event (or console command); otherwise poll the
-        // socket/heartbeat after at most 1 ms.
-        SenderWin.wait_event(1u32)
+        std.time.sleep(std.time.millis(1i64))
     }
 
     // Never leave the MSI cursor parked in the middle or input swallowed after a session ends.
