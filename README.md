@@ -4,7 +4,7 @@
 
 接收端屏幕可以摆在发送端屏幕**右侧**，两块屏幕像一台电脑的左右拼接屏：光标在哪块屏幕上，键盘和鼠标就归哪台电脑。把光标推过发送端屏幕右边缘即可进入接收端屏幕；在接收端屏幕把光标推过屏幕左边缘即可回到发送端。
 
-- 发送端：低级键鼠钩子 + Raw Input 采集，批量转发；支持指针速度同步、滚轮与横向滚轮、断线重连、局域网自动发现。
+- 发送端：低级键鼠钩子 + Raw Input 采集，批量转发；维护跨屏权威光标位置并以绝对坐标驱动接收端指针，支持滚轮与横向滚轮、断线重连、局域网自动发现。
 - 接收端：监听、token 校验、`SendInput` 批量注入；不安装服务、不设开机自启、不做休眠保持，由用户手动启动和关闭；默认单线程、常驻低占用，断开连接后继续等待下一次连接。
 
 ## 目录结构
@@ -14,19 +14,20 @@
   - 事件 8 字节：`kind u8, flags u8, a u16, b u16, r u16`。
   - 帧类型：1 Hello、2 Welcome、3 Input、4 Ping、5 Pong、6 Bye、7 Focus、8 Leave；局域网发现另用 UDP 数据报：9 Discover、10 Announce。
   - 事件类型：1 KeyDown、2 KeyUp（a=扫描码，flags bit0=扩展键）、3 MouseAbs、4 MouseRel（a=dx，b=dy，i16）、5 ButtonDown、6 ButtonUp（a=按钮位）、7 Wheel（a=i16 增量，flags bit0=横向滚动）、8 Heartbeat。
-  - `Focus`（flags：0 取消、1 从接收端左边缘进入）和 `Leave` 携带归一化坐标 `Point { x, y }`（4 字节，0..65535）：进入时 `{ x: 0, y }` 为发送端右边缘的归一化高度，`Leave` 时 `{ x: 0, y }` 为接收端左边缘的归一化高度。
+  - `Focus`（flags：0 取消、1 从接收端左边缘进入）携带归一化坐标 `Point { x, y }`（4 字节，0..65535）：进入时 `{ x: 0, y }` 为发送端右边缘的归一化高度。`Leave`（kind=8）保留在协议中，v3 接收端不再发送。
 - `agent/`：接收端入口 `agent.main`；`agent/win/inject_win.c` 为 Win32 注入 shim，`agent/win/discover_win.c` 为局域网发现应答线程。
   - 单线程阻塞 accept → recv，同一时间只服务一个连接。校验 Hello 的 token 后回 Welcome（屏幕物理像素尺寸、DPI、会话号；PerMonitorV2）。
-  - Focus(enter)：按 Hello 可选字段中的发送端指针速度（`SPI_GETMOUSESPEED`），在内存中设置接收端指针速度（`SPI_SETMOUSESPEED`，不写注册表），并把接收端光标放到左边缘对应 y。
-  - Focus(cancel) / Leave / 断线 / 看门狗 / 退出：释放所有已按下的键和按钮，恢复接收端指针速度，并把接收端光标停到屏幕右下角。
-  - Input：每批只调用一次 `SendInput`；滚轮使用有符号增量本身（±120 为一格），横向滚轮同理；批次内的相对移动把光标推出屏幕左边缘时，自动释放按键并回 `Pong` + `Leave`（带归一化 y）。
+  - Focus(enter)：把接收端光标放到左边缘对应 y；进入后由发送端发来的绝对坐标驱动。
+  - Focus(cancel) / 断线 / 看门狗 / 退出：释放所有已按下的键和按钮，并把接收端光标停到屏幕右下角。
+  - Input：每批只调用一次 `SendInput`；鼠标移动由发送端发送绝对坐标（`MouseAbs`，归一化 0..65535），不依赖接收端指针速度或系统加速；接收端只负责渲染，不再根据光标是否碰到左边缘推断 `Leave`。滚轮使用有符号增量本身（±120 为一格），横向滚轮同理。
   - 看门狗：socket `SO_RCVTIMEO=2.5s`，静默超时即断开并释放输入。
   - 局域网发现：同一端口号（默认 UDP 34567）上由后台线程应答 `Discover`，返回 `Announce`；无状态，不影响 TCP 会话。
 - `sender/`：发送端入口 `sender.main`；`sender/win/capture_win.c` 为 Win32 采集 shim，`sender/win.blood` 为绑定与纯函数辅助。
   - 隐藏顶层窗口 + 低级键盘/鼠标钩子（`WH_KEYBOARD_LL`、`WH_MOUSE_LL`）+ `RIDEV_INPUTSINK` 原始鼠标输入；钩子线程写入 8192 槽环形队列，主循环消费。
   - 两种模式：`LOCAL`（光标在发送端，钩子放行，只保持心跳并检测右边缘）；`GO`（吞掉键鼠并转发，鼠标移动用 Raw Input 相对增量）。
-  - 发送端光标碰到右边缘并继续向右推 → 进入接收端左边缘（y 按比例映射），发送端光标保持最后位置；在接收端左边缘继续向左推 → 接收端回 `Leave` → 发送端光标回到发送端右边缘对应 y。
-  - 发送端在 Hello 末尾附带自身指针速度，接收端在 Focus 期间套用相同速度。
+  - 发送端按自身指针速度把 Raw Input 增量积分成接收端坐标系内的定点位置，并换算成归一化绝对坐标发送；接收端不再自行累积相对位移，轨迹与合包/网络节奏解耦。
+  - 发送端光标碰到右边缘并继续向右推 → 进入接收端左边缘（y 按比例映射）；发送端积分后的逻辑坐标向左越过接收端左边界时，由发送端发 `Focus(cancel)` 并把自己的光标放回右边缘对应 y，接收端光标停到右下角。是否离开完全由发送端权威坐标决定，不再依赖接收端实际光标位置。
+  - Hello 末尾仍附带发送端指针速度（`SPI_GETMOUSESPEED`）以兼容旧格式和日志；v3 的绝对坐标不受接收端指针速度设置影响。
   - `Ctrl+Alt+F9` 强制回到发送端。程序退出（含 `--seconds` 到时）会自动取消 Focus 并把光标放回。
   - 批量策略：每 8ms 或遇到按键/按钮/滚轮立即 flush；连续 `MouseAbs` 合并，`MouseRel` 不合并；每帧最多 256 个事件；空闲每 500ms 发 `Ping`；2.5s 无回包判定失联并回到 LOCAL；断线后按 1/2/5/10/30s 退避重连；重连期间丢弃陈旧输入。
 - `scripts/build.ps1`：check / test / lint / build 任务。
@@ -60,7 +61,7 @@ goagent.exe --bind 0.0.0.0 --port 34567 --token <token>
 | `--bind <ip>` | 监听地址，默认 `0.0.0.0` |
 | `--port <n>` | 监听端口，默认 `34567`（TCP 与 UDP 同号） |
 | `--token <token>` | 共享 token；默认读取环境变量 `GOINPUT_TOKEN` |
-| `--log` | 打印 hello / focus / leave / 断开统计 / 发现应答等低频日志 |
+| `--log` | 打印 hello / focus / 断开统计 / 发现应答等低频日志 |
 | `--once` | 只服务一个连接后退出（测试用） |
 
 示例防火墙规则（管理员 PowerShell）：
@@ -134,7 +135,7 @@ $env:GOINPUT_ADDR = '192.0.2.10:34567'
 
 ## 协议与自动发现
 
-- 所有帧小端序。Hello 负载为 `u16 协议版本 + token 文本`，可附带末尾 `u16` 指针速度（旧版 sender 不带也可连接）；token 不匹配直接断开。Welcome 为屏幕宽、高、DPI、会话号（各 u16）。
+- 所有帧小端序。当前协议版本为 v3（发送端权威光标 + `MouseAbs` 绝对坐标）。Hello 负载为 `u16 协议版本 + token 文本`，可附带末尾 `u16` 指针速度（仅供日志与兼容）；token 不匹配或协议版本不一致直接断开。Welcome 为屏幕宽、高、DPI、会话号（各 u16）。
 - 发现数据报就是“帧头 + 负载”：
   - `Discover`（kind=9）：`u16 协议版本 + 16 字节随机 nonce`（共 26 字节）。
   - `Announce`（kind=10）：`u16 协议版本 + 32 字节 HMAC-SHA256`（共 42 字节）；HMAC 的密钥是共享 token，消息为 `"goinput-announce-v1" || nonce`。
@@ -153,7 +154,7 @@ $env:GOINPUT_ADDR = '192.0.2.10:34567'
 pwsh -NoProfile -File scripts/build.ps1 -Task test
 ```
 
-单元测试覆盖协议 v2 编解码（帧头、事件、Input 合并、Welcome、Focus/Leave、指针速度可选字段、滚轮与横向滚轮）、发现帧与 HMAC 校验、发送端辅助函数（重连退避、地址候选拆分、广播地址计算、`--seconds` 剩余时间计算、暂停/已聚焦时禁止再次进入接收端）。
+单元测试覆盖协议 v3 编解码（帧头、事件、Input 合并、Welcome、Focus/Leave、指针速度可选字段、滚轮与横向滚轮）、发现帧与 HMAC 校验、发送端辅助函数（重连退避、地址候选拆分、广播地址计算、`--seconds` 剩余时间计算、暂停/已聚焦时禁止再次进入接收端、指针速度系数与定点/归一化坐标换算）。
 
 端到端可在同一台机器回环验证：
 

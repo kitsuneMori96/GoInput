@@ -112,3 +112,53 @@ pub fn subnet_broadcast_bits(ip_bits: u32) -> Option<u32> {
 pub fn edge_enter_normalized(coord_px: u16, msi_height: u32) -> u16 {
     protocol.normalize_axis(coord_px.to_u64(), msi_height.to_u64())
 }
+
+/// Windows pointer speed slider (SPI_GETMOUSESPEED, 1..20) as a sensitivity factor over 32.
+/// Same public mapping Windows uses for raw mouse counts; out-of-range values fall back to the
+/// neutral 10/20 -> 1:1 factor. The sender integrates pointer position with this factor so the
+/// Go cursor is authoritative and does not depend on Go-side pointer settings or acceleration.
+pub fn pointer_factor_32(speed: i32) -> i64 {
+    let table = [
+        1i64, 2i64, 4i64, 8i64, 12i64, 16i64, 20i64, 24i64, 28i64, 32i64,
+        40i64, 48i64, 56i64, 64i64, 72i64, 80i64, 88i64, 96i64, 104i64, 112i64,
+    ]
+    if speed < 1i32 || speed > 20i32 {
+        return 32i64
+    }
+    let idx = (speed - 1i32).to_u64()
+    table[idx]
+}
+
+/// Sign-extend a 16-bit wire delta (stored in an unsigned field) to a signed 64-bit value.
+pub fn signed16(v: u16) -> i64 {
+    if v >= 0x8000u16 {
+        v.to_i64() - 65536i64
+    } else {
+        v.to_i64()
+    }
+}
+
+/// Convert a fixed-point Go pixel position (1/256 px units, range 0..max) to the 0..65535
+/// normalized range used by absolute SendInput, rounding to the nearest unit.
+pub fn fp_to_norm(pos: i64, max: i64) -> u16 {
+    if max <= 0i64 {
+        return 0u16
+    }
+    let p = if pos < 0i64 {
+        0i64
+    } else if pos > max {
+        max
+    } else {
+        pos
+    }
+    let v = (p * 65535i64 + max / 2i64) / max
+    if v > 65535i64 { 65535u16 } else { v.to_u16() }
+}
+
+/// Inverse of `fp_to_norm` for a normalized 0..65535 coordinate.
+pub fn fp_from_norm(n: u16, max: i64) -> i64 {
+    if max <= 0i64 {
+        return 0i64
+    }
+    n.to_i64() * max / 65535i64
+}

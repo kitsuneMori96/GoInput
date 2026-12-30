@@ -267,6 +267,15 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64, mut pause: Pause
     let last_flush_ms = t_start
     let seq = 0u32
     let mode = MODE_LOCAL
+    // Authoritative Go pointer position in fixed-point Go pixels (1/256 px). The sender owns
+    // this state; Go only renders absolute positions, so batching/timing never changes the path.
+    let go_w = geometry.width.to_i64()
+    let go_h = geometry.height.to_i64()
+    let max_gx = if go_w > 1i64 { (go_w - 1i64) * 256i64 } else { 0i64 }
+    let max_gy = if go_h > 1i64 { (go_h - 1i64) * 256i64 } else { 0i64 }
+    let pointer_factor = pointer_factor_32(msi_speed)
+    let gx = 0i64
+    let gy = 0i64
     let batch: Vec<protocol.Event> = []
     let pending_ping_seq = 0u32
     let pending_ping_ns = 0u64
@@ -403,6 +412,8 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64, mut pause: Pause
                         break
                     }
                     batch.clear()
+                    gx = 0i64
+                    gy = fp_from_norm(ny, max_gy)
                     let _ = SenderWin.enter_go()
                     mode = MODE_GO
                     last_sent_ms = t_before
@@ -410,14 +421,56 @@ fn run_session(move fd: std.os.Fd, token: str, max_run_ms: u64, mut pause: Pause
                 }
             } else if mode == MODE_GO {
                 let ev = decode_event(v)
-                protocol.push_coalesced(mut batch, ev)
+                let pushed = true
+                if ev.kind == protocol.EV_MOUSE_REL {
+                    // Raw counts -> fixed-point Go pixels using the MSI sensitivity slider. The
+                    // Go cursor is then positioned absolutely, independent of Go acceleration.
+                    let dx = signed16(ev.a)
+                    let dy = signed16(ev.b)
+                    gx += dx * pointer_factor * 8i64
+                    gy += dy * pointer_factor * 8i64
+                    if gy < 0i64 {
+                        gy = 0i64
+                    } else if gy > max_gy {
+                        gy = max_gy
+                    }
+                    if gx < 0i64 {
+                        // The authoritative pointer crossed Go's left edge: leave Go ourselves.
+                        pushed = false
+                        let ny = fp_to_norm(gy, max_gy)
+                        seq += 1u32
+                        let ok_send = try {
+                            send_focus(fd, seq, protocol.FOCUS_CANCEL, 0u16, 0u16)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        batch.clear()
+                        let _ = SenderWin.enter_local(ny.to_u32())
+                        mode = MODE_LOCAL
+                        if !ok_send {
+                            reason = 1u8
+                            done = true
+                            break
+                        }
+                    } else {
+                        if gx > max_gx {
+                            gx = max_gx
+                        }
+                        let nx = fp_to_norm(gx, max_gx)
+                        let ny = fp_to_norm(gy, max_gy)
+                        protocol.push_coalesced(mut batch, protocol.mouse_abs_event(nx, ny))
+                    }
+                } else {
+                    protocol.push_coalesced(mut batch, ev)
+                }
                 events_total += 1u64
                 let immediate = ev.kind == protocol.EV_KEY_DOWN
                     || ev.kind == protocol.EV_KEY_UP
                     || ev.kind == protocol.EV_BUTTON_DOWN
                     || ev.kind == protocol.EV_BUTTON_UP
                     || ev.kind == protocol.EV_WHEEL
-                if immediate || batch.len() >= protocol.MAX_EVENTS {
+                if pushed && mode == MODE_GO && (immediate || batch.len() >= protocol.MAX_EVENTS) {
                     seq += 1u32
                     let ok_send = try {
                         send_input(fd, seq, batch.view_of())?

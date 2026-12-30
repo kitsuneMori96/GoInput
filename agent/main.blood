@@ -19,9 +19,6 @@ shareable extern service AgentWin {
     fn focus(nx: u32, ny: u32) -> i32 = "gi_agent_focus"
     fn unfocus() -> i32 = "gi_agent_unfocus"
     fn inject(payload: [u8]) -> i32 = "gi_agent_inject"
-    fn cursor_y() -> u32 = "gi_agent_cursor_y"
-    fn set_pointer_speed(speed: i32) -> i32 = "gi_agent_set_pointer_speed"
-    fn pointer_speed() -> i32 = "gi_agent_pointer_speed"
     fn discover_start(port: u32, token: [u8], log: i32) -> i32 = "gi_agent_discover_start"
 }
 
@@ -36,7 +33,6 @@ struct Session {
     frames: u64
     injected: u64
     skipped: u64
-    leaves: u64
     errors: u64
 }
 
@@ -71,12 +67,6 @@ fn send_pong(fd: std.os.Fd, seq: u32) needs { std.sys.Net } fails { std.sys.IoEr
     std.sys.Net.send(fd, out.view_of())?
 }
 
-fn send_leave(fd: std.os.Fd, seq: u32, ny: u16) needs { std.sys.Net } fails { std.sys.IoError } {
-    let out = std.bytes.Bytes.new()
-    protocol.write_point_frame(mut out, protocol.KIND_LEAVE, 0u8, seq, protocol.Point { x: 0u16, y: ny })
-    std.sys.Net.send(fd, out.view_of())?
-}
-
 /// Handle one complete frame; returns false when the connection should close.
 fn handle_frame(fd: std.os.Fd, h: protocol.Header, payload: [u8], token: str, log: bool, mut st: Session) -> bool needs { std.sys.Net, std.sys.Stdio, AgentWin } {
     match h.kind {
@@ -84,13 +74,12 @@ fn handle_frame(fd: std.os.Fd, h: protocol.Header, payload: [u8], token: str, lo
             if st.authed || !protocol.hello_matches(payload, token) {
                 return false
             }
-            // Optional Hello speed: 0 clears any preference from an older sender. Applied while
-            // focused and restored on unfocus by the C shim.
+            // Optional Hello speed is accepted for wire compatibility and logged only: pointer
+            // positions now arrive absolute, so Go's own pointer speed/acceleration is unused.
             let hello_speed = match protocol.read_hello_speed(payload, token) {
                 .Some(sp) => sp,
                 .None => 0u16,
             }
-            let _ = AgentWin.set_pointer_speed(hello_speed.to_i32())
             if log {
                 log_line("hello speed=${hello_speed}\n")
             }
@@ -135,7 +124,7 @@ fn handle_frame(fd: std.os.Fd, h: protocol.Header, payload: [u8], token: str, lo
             }
             if log {
                 if st.focused {
-                    log_line("focus go speed=${AgentWin.pointer_speed()}\n")
+                    log_line("focus go\n")
                 } else {
                     log_line("focus local\n")
                 }
@@ -162,27 +151,12 @@ fn handle_frame(fd: std.os.Fd, h: protocol.Header, payload: [u8], token: str, lo
                 // In-flight batches after Leave or FocusCancel are dropped, never injected.
                 st.skipped += 1u64
             } else {
+                // The agent only renders: absolute pointer positions and discrete events are
+                // injected as received. Leaving Go is decided by the sender and arrives as
+                // Focus(cancel), so the cursor can never bounce back on its own.
                 let rc = AgentWin.inject(payload)
                 if rc == 0i32 {
                     st.injected += 1u64
-                } else if rc == 1i32 {
-                    st.injected += 1u64
-                    st.leaves += 1u64
-                    let cy = AgentWin.cursor_y().to_u64()
-                    let _ = AgentWin.unfocus()
-                    st.focused = false
-                    let ny = protocol.normalize_axis(cy, st.height.to_u64())
-                    let sent = try {
-                        send_pong(fd, h.seq)?
-                        send_leave(fd, h.seq, ny)?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false,
-                    }
-                    if log {
-                        log_line("leave -> local\n")
-                    }
-                    return sent
                 } else {
                     st.errors += 1u64
                     if log {
@@ -260,7 +234,6 @@ fn serve_client(move fd: std.os.Fd, token: str, log: bool, geometry: protocol.We
         frames: 0u64
         injected: 0u64
         skipped: 0u64
-        leaves: 0u64
         errors: 0u64
     }
     loop {
@@ -278,7 +251,7 @@ fn serve_client(move fd: std.os.Fd, token: str, log: bool, geometry: protocol.We
                     protocol.consume_frame(mut rx, total)
                     if !keep {
                         if log {
-                            log_line("session end frames=${st.frames} injected=${st.injected} skipped=${st.skipped} leaves=${st.leaves} errors=${st.errors}\n")
+                            log_line("session end frames=${st.frames} injected=${st.injected} skipped=${st.skipped} errors=${st.errors}\n")
                         }
                         return
                     }

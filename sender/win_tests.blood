@@ -80,6 +80,38 @@ test "right edge entry keeps vertical proportion" {
     assert edge_enter_normalized(539u16, 1080u32) == 32737u16
 }
 
+test "pointer speed maps to the Windows sensitivity factor" {
+    assert pointer_factor_32(6i32) == 16i64
+    assert pointer_factor_32(10i32) == 32i64
+    assert pointer_factor_32(20i32) == 112i64
+    assert pointer_factor_32(0i32) == 32i64
+    assert pointer_factor_32(99i32) == 32i64
+}
+
+test "fixed-point pointer position maps to and from normalized coordinates" {
+    let max_x = 1799i64 * 256i64
+    let max_y = 1199i64 * 256i64
+    assert fp_to_norm(0i64, max_x) == 0u16
+    assert fp_to_norm(max_x, max_x) == 65535u16
+    assert fp_to_norm(-50i64, max_x) == 0u16
+    assert fp_to_norm(max_x + 50i64, max_x) == 65535u16
+    assert fp_from_norm(0u16, max_y) == 0i64
+    assert fp_from_norm(65535u16, max_y) == max_y
+    // A one-pixel move in a 1800-wide screen stays within one pixel after normalization
+    // (65535 units over 1799 pixels is coarser than 1/256 px, so the remainder rounds).
+    let one_px = 256i64
+    let n = fp_to_norm(one_px, max_x)
+    let back = fp_from_norm(n, max_x)
+    assert back >= 200i64
+    assert back <= 300i64
+}
+
+test "signed wire delta sign extends" {
+    assert signed16(0xFFFFu16) == -1i64
+    assert signed16(0x8000u16) == -32768i64
+    assert signed16(0x7FFFu16) == 32767i64
+}
+
 test "agent Leave switches back with its normalized y" {
     let out = std.bytes.Bytes.new()
     protocol.write_point_frame(mut out, protocol.KIND_LEAVE, 0u8, 9u32, protocol.Point { x: 0u16, y: 30000u16 })

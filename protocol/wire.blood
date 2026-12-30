@@ -8,7 +8,9 @@
 /// `len` counts payload bytes only. An Input payload is `count * 8` bytes.
 namespace protocol
 
-pub const PROTOCOL_VERSION: u16 = 1
+/// v3: the sender owns the pointer and sends absolute 0..65535 positions as `MouseAbs`; the
+/// agent no longer infers Leave from its cursor hitting the left edge.
+pub const PROTOCOL_VERSION: u16 = 3
 
 pub const HEADER_BYTES: u64 = 8
 pub const EVENT_BYTES: u64 = 8
