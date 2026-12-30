@@ -262,7 +262,7 @@ int32_t gi_agent_unfocus(void) {
     return 0;
 }
 
-// Decode and inject one Input payload. Returns GI_INJECT_LEAVE when the batch moved the cursor
+// Decode and inject one Input payload (one SendInput per batch). Returns GI_INJECT_LEAVE when the batch moved the cursor
 // left to the left edge (Go is right of the MSI; the caller answers with a Leave frame and calls
 // gi_agent_unfocus).
 int32_t gi_agent_inject(const uint8_t *payload, size_t len) {

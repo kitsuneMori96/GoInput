@@ -82,6 +82,7 @@ static volatile LONG g_mode = 0; // 0 = LOCAL, 1 = GO
 
 static HANDLE g_thread = NULL;
 static HANDLE g_ready = NULL;
+static HANDLE g_wake = NULL;
 static DWORD g_tid = 0;
 static HHOOK g_keyboard_hook = NULL;
 static HHOOK g_mouse_hook = NULL;
@@ -119,6 +120,9 @@ static void push_ev(uint64_t v) {
     g_ring[tail] = v;
     MemoryBarrier();
     g_tail = next;
+    if (g_wake != NULL) {
+        SetEvent(g_wake);
+    }
 }
 
 static int mode_is_go(void) {
@@ -377,6 +381,9 @@ static void push_cmd(uint8_t cmd) {
     g_cmd_ring[tail] = cmd;
     MemoryBarrier();
     InterlockedExchange(&g_cmd_tail, next);
+    if (g_wake != NULL) {
+        SetEvent(g_wake);
+    }
 }
 
 static int cmd_eq(const char *s, size_t n, const char *lit) {
@@ -467,7 +474,7 @@ int32_t gi_sender_start(void) {
         return 1;
     }
     ensure_dpi_aware();
-    // 1 ms Sleep granularity for the Blood main loop (batches flush every 8 ms).
+    // 1 ms Sleep granularity for the Blood main loop (batches flush every 4 ms).
     (void)timeBeginPeriod(1);
     InterlockedExchange(&g_head, 0);
     InterlockedExchange(&g_tail, 0);
@@ -477,13 +484,18 @@ int32_t gi_sender_start(void) {
     g_hotkey_down = 0;
     g_abs_valid = 0;
     g_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (g_ready == NULL) {
+    g_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (g_ready == NULL || g_wake == NULL) {
+        if (g_ready != NULL) { CloseHandle(g_ready); g_ready = NULL; }
+        if (g_wake != NULL) { CloseHandle(g_wake); g_wake = NULL; }
         return 0;
     }
     g_thread = CreateThread(NULL, 0, hook_thread, 0, 0, &g_tid);
     if (g_thread == NULL) {
         CloseHandle(g_ready);
         g_ready = NULL;
+        CloseHandle(g_wake);
+        g_wake = NULL;
         return 0;
     }
     DWORD waited = WaitForSingleObject(g_ready, 3000);
@@ -521,9 +533,23 @@ void gi_sender_stop(void) {
         CloseHandle(g_ready);
         g_ready = NULL;
     }
+    if (g_wake != NULL) {
+        CloseHandle(g_wake);
+        g_wake = NULL;
+    }
     g_tid = 0;
     InterlockedExchange(&g_mode, 0);
     (void)timeEndPeriod(1);
+}
+
+// Wait until an event or console command is queued, or `ms` elapses. Auto-reset: a signal that
+// arrived before this call still returns immediately, so nothing is lost between drain and wait.
+void gi_sender_wait(uint32_t ms) {
+    if (g_wake != NULL) {
+        (void)WaitForSingleObject(g_wake, ms);
+    } else {
+        Sleep(ms);
+    }
 }
 
 
