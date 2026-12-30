@@ -638,9 +638,11 @@ fn random_nonce() -> Option<[u8; 16]> needs { std.sys.Random } {
     }
 }
 
-/// Broadcast destinations for LAN discovery: the /24 directed broadcast of every non-loopback
-/// IPv4 interface plus the limited broadcast 255.255.255.255, without duplicates.
-fn broadcast_targets() -> Vec<std.sys.Ipv4Addr> needs { std.sys.Net } {
+/// Discovery destinations: the /24 directed broadcast of every non-loopback IPv4 interface, the
+/// unicast 100.x address of every reachable Tailscale peer (Tailscale forwards unicast only, so a
+/// subnet broadcast cannot cross it), plus the limited broadcast 255.255.255.255, without
+/// duplicates. Peers are skipped silently when Tailscale is not installed or connected.
+fn broadcast_targets() -> Vec<std.sys.Ipv4Addr> needs { std.sys.Net, SenderWin } {
     let out: Vec<std.sys.Ipv4Addr> = []
     let addrs: Option<Vec<std.sys.Ipv4Addr>> = try {
         Option.Some(std.sys.Net.local_addrs()?)
@@ -671,6 +673,25 @@ fn broadcast_targets() -> Vec<std.sys.Ipv4Addr> needs { std.sys.Net } {
         }
         .None => {}
     }
+    let peers = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+    ]
+    let peer_count = SenderWin.tailscale_peers(mut peers)
+    let p = 0u64
+    while p < peer_count.to_u64() {
+        let b = peers[p]
+        let seen = false
+        let j = 0u64
+        while j < out.len() {
+            if std.sys.Ipv4Addr.bits(out[j]) == b { seen = true }
+            j += 1u64
+        }
+        if !seen {
+            out.push(std.sys.Ipv4Addr.from_bits(b))
+        }
+        p += 1u64
+    }
     out.push(std.sys.Ipv4Addr.from_bits(0xFFFFFFFFu32))
     out
 }
@@ -678,7 +699,7 @@ fn broadcast_targets() -> Vec<std.sys.Ipv4Addr> needs { std.sys.Net } {
 /// One LAN discovery round: broadcast a Discover frame with a fresh random nonce, listen up to
 /// `wait_ms` for an Announce whose HMAC verifies under `token`, and return the responder's
 /// `ip:port` address. Uses ephemeral UDP port 0; a single broadcast normally answers in a few ms.
-fn discover_addr(token: str, port: u16, wait_ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc } {
+fn discover_addr(token: str, port: u16, wait_ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc, SenderWin } {
     let nonce = match random_nonce() {
         .Some(n) => n,
         .None => return Option.None,
@@ -764,7 +785,7 @@ fn discover_addr(token: str, port: u16, wait_ms: u64) -> Option<str> needs { std
 
 /// One reconnect attempt, in order: cached last-good address, LAN broadcast discovery (when
 /// enabled), then the fixed candidates. The address that connects is remembered for next time.
-fn acquire_connection(mut state: LinkState, candidates: [str], discover: bool, token: str) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+fn acquire_connection(mut state: LinkState, candidates: [str], discover: bool, token: str) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Stdio, SenderWin } {
     if state.last_good.len() > 0u64 {
         match connect_one(state.last_good) {
             .Some(f) => return Option.Some(f),
@@ -908,7 +929,7 @@ fn wait_commands(mut pause: PauseState, wait_ms: u64) -> bool needs { std.sys.Cl
 fn run() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, SenderWin, std.os.Libc } {
     let opts = parse_args()
     if opts.help {
-        log_line("usage: gosender [--addr host:port[,host:port...]] [--token TOKEN] [--seconds N] [--discover|--no-discover] [--paused]\n  token also read from GOINPUT_TOKEN; fixed candidates also read from GOINPUT_ADDR\n  default order: last good address, UDP LAN discovery (needs UDP ${DISCOVER_PORT} on the Go agent)\n  --addr/GOINPUT_ADDR add fixed candidates and turn discovery off; --discover forces it on\n  --paused starts with forwarding paused (Enter or resume in the sender console re-enables)\n  sender console while running: <Enter> or toggle = pause/resume, pause, resume, status, quit, help\n  in-session hotkey: Ctrl+Alt+F9 forces keyboard/mouse back to the MSI screen\n")
+        log_line("usage: gosender [--addr host:port[,host:port...]] [--token TOKEN] [--seconds N] [--discover|--no-discover] [--paused]\n  token also read from GOINPUT_TOKEN; fixed candidates also read from GOINPUT_ADDR\n  default order: last good address, UDP discovery (subnet broadcast + unicast to Tailscale peers; needs UDP ${DISCOVER_PORT} on the Go agent)\n  --addr/GOINPUT_ADDR add fixed candidates and turn discovery off; --discover forces it on\n  --paused starts with forwarding paused (Enter or resume in the sender console re-enables)\n  sender console while running: <Enter> or toggle = pause/resume, pause, resume, status, quit, help\n  in-session hotkey: Ctrl+Alt+F9 forces keyboard/mouse back to the MSI screen\n")
         return 0u8
     }
     if opts.token.len() < 8u64 {
