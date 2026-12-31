@@ -122,7 +122,7 @@ pub fn is_known_event_kind(kind: u8) -> bool {
 }
 
 /// A key press or release carrying a scan code and the extended flag.
-pub fn key_event(down: bool, scan: u16, extended: bool) -> Event {
+priv fn key_event(down: bool, scan: u16, extended: bool) -> Event {
     Event {
         kind: if down { EV_KEY_DOWN } else { EV_KEY_UP }
         flags: if extended { KEY_EXTENDED } else { 0u8 }

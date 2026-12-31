@@ -15,14 +15,14 @@
   - 帧类型：1 Hello、2 Welcome、3 Input、4 Ping、5 Pong、6 Bye、7 Focus、8 Leave；局域网发现另用 UDP 数据报：9 Discover、10 Announce。
   - 事件类型：1 KeyDown、2 KeyUp（a=扫描码，flags bit0=扩展键）、3 MouseAbs、4 MouseRel（a=dx，b=dy，i16）、5 ButtonDown、6 ButtonUp（a=按钮位）、7 Wheel（a=i16 增量，flags bit0=横向滚动）、8 Heartbeat。
   - `Focus`（flags：0 取消、1 从接收端左边缘进入）携带归一化坐标 `Point { x, y }`（4 字节，0..65535）：进入时 `{ x: 0, y }` 为发送端右边缘的归一化高度。`Leave`（kind=8）保留在协议中，v3 接收端不再发送。
-- `agent/`：接收端入口 `agent.main`；`agent/win/inject_win.c` 为 Win32 注入 shim，`agent/win/discover_win.c` 为局域网发现应答线程。
+- `agent/`：接收端入口 `agent.main`；`agent/win/inject_win.c` 为 Win32 注入 shim，`agent/win/discover_win.c` 为局域网发现应答线程，`agent/tests.blood` 为参数与解码单测。
   - 单线程阻塞 accept → recv，同一时间只服务一个连接。校验 Hello 的 token 后回 Welcome（屏幕物理像素尺寸、DPI、会话号；PerMonitorV2）。
   - Focus(enter)：把接收端光标放到左边缘对应 y；进入后由发送端发来的绝对坐标驱动。
   - Focus(cancel) / 断线 / 看门狗 / 退出：释放所有已按下的键和按钮，并把接收端光标停到屏幕右下角。
   - Input：每批只调用一次 `SendInput`；鼠标移动由发送端发送绝对坐标（`MouseAbs`，归一化 0..65535），不依赖接收端指针速度或系统加速；接收端只负责渲染，不再根据光标是否碰到左边缘推断 `Leave`。滚轮使用有符号增量本身（±120 为一格），横向滚轮同理。
   - 看门狗：socket `SO_RCVTIMEO=2.5s`，静默超时即断开并释放输入。
   - 局域网发现：同一端口号（默认 UDP 34567）上由后台线程应答 `Discover`，返回 `Announce`；无状态，不影响 TCP 会话。
-- `sender/`：发送端入口 `sender.main`；`sender/win/capture_win.c` 为 Win32 采集 shim，`sender/win.blood` 为绑定与纯函数辅助。
+- `sender/`：发送端入口 `sender.main`；`sender/win/capture_win.c` 为 Win32 采集 shim，`sender/win.blood` 为绑定与纯函数辅助，`sender/win_tests.blood` 为发送端单测。
   - 隐藏顶层窗口 + 低级键盘/鼠标钩子（`WH_KEYBOARD_LL`、`WH_MOUSE_LL`）+ `RIDEV_INPUTSINK` 原始鼠标输入；钩子线程写入 8192 槽环形队列，主循环消费。
   - 两种模式：`LOCAL`（光标在发送端，钩子放行，只保持心跳并检测右边缘）；`GO`（吞掉键鼠并转发，鼠标移动用 Raw Input 相对增量）。
   - 发送端对每个 Raw Input 报告套用 Windows 指针 ballistics（`SPI_GETMOUSESPEED` 滑块、`SPI_GETMOUSE`/注册表 `MouseSpeed` 的“提高指针精确度”开关、系统 DPI 缩放、默认 SmoothMouse 曲线、加速跨段平均与按轴亚像素余量），再把整数像素增量积分成接收端坐标系内的定点位置，换算成归一化绝对坐标发送。开启加速时快速移动按 Windows 曲线提速；关闭加速时按滑块系数 × 显示缩放线性移动。接收端不再自行累积相对位移，轨迹与合包/网络节奏解耦。
@@ -30,19 +30,26 @@
   - Hello 末尾仍附带发送端指针速度（`SPI_GETMOUSESPEED`）以兼容旧格式和日志；v3 的绝对坐标由发送端按本机鼠标设置积分，不受接收端指针速度或加速设置影响。
   - `Ctrl+Alt+F9` 强制回到发送端。程序退出（含 `--seconds` 到时）会自动取消 Focus 并把光标放回。
   - 批量策略：每 8ms 或遇到按键/按钮/滚轮立即 flush；连续 `MouseAbs` 合并，`MouseRel` 不合并；每帧最多 256 个事件；空闲每 500ms 发 `Ping`；2.5s 无回包判定失联并回到 LOCAL；断线后按 1/2/5/10/30s 退避重连；重连期间丢弃陈旧输入。
-- `scripts/build.ps1`：check / test / lint / build 任务。
+- `scripts/build.ps1`：统一开发入口（环境准备、check / test / lint / build / e2e 任务与耗时汇总）。
+- `scripts/smoke.ps1`：本机回环冒烟，用构建产物在随机端口验证真实两端握手、心跳与优雅退出。
+- `blood-lint.json`、`.editorconfig` 与各目录 `AGENTS.md`：lint 配置、格式约定与开发说明。
 
 ## 构建
 
 ```powershell
-pwsh -NoProfile -File scripts/build.ps1            # check + test + lint + build 到 build/
+pwsh -NoProfile -File scripts/build.ps1                       # check + test + lint + build + 回环冒烟
+pwsh -NoProfile -File scripts/build.ps1 -Task check
 pwsh -NoProfile -File scripts/build.ps1 -Task test
+pwsh -NoProfile -File scripts/build.ps1 -Task test -TestFilter ballistics
+pwsh -NoProfile -File scripts/build.ps1 -Task lint
 pwsh -NoProfile -File scripts/build.ps1 -Task build
+pwsh -NoProfile -File scripts/build.ps1 -Task e2e             # build + 回环冒烟
+pwsh -NoProfile -File scripts/build.ps1 -Task build -OutDir $env:TEMP\goinput-build
 ```
 
 脚本按 `$env:BLOOD_EXE`、PATH、常见安装目录的顺序查找 Blood（需 0.0.25），按 `$env:BLOOD_CC`、PATH 的顺序查找 Clang，并准备 MSVC 环境；也可用 `-Blood` / `-OutDir` 参数指定。默认设置 `BLOOD_CPU=generic`，产物是 x86-64 基线指令集，兼容没有 AVX2 的较旧 CPU。
 
-产物：`build\goagent.exe`（接收端）与 `build\gosender.exe`（发送端）。
+产物：`build\goagent.exe`（接收端）与 `build\gosender.exe`（发送端）。若目标文件正被运行中的进程占用，构建会在开始前明确报错；此时先停掉对应进程，或用 `-OutDir` 输出到临时目录。回环冒烟用 `--paused` 启动发送端，不会接管当前桌面鼠标，临时日志写在 `%TEMP%\opencode` 并在结束后清理。
 
 ## 使用
 
@@ -152,11 +159,13 @@ $env:GOINPUT_ADDR = '192.0.2.10:34567'
 
 ```powershell
 pwsh -NoProfile -File scripts/build.ps1 -Task test
+pwsh -NoProfile -File scripts/build.ps1 -Task test -TestFilter ballistics
+pwsh -NoProfile -File scripts/build.ps1 -Task e2e
 ```
 
-单元测试覆盖协议 v3 编解码（帧头、事件、Input 合并、Welcome、Focus/Leave、指针速度可选字段、滚轮与横向滚轮）、发现帧与 HMAC 校验、发送端辅助函数（重连退避、地址候选拆分、广播地址计算、`--seconds` 剩余时间计算、暂停/已聚焦时禁止再次进入接收端、指针速度滑块系数、Windows ballistics 曲线/缩放/余量/跨段平均与定点/归一化坐标换算）。
+当前 38 项单元测试覆盖：协议 v3 编解码（帧头、事件、Input 合并、Welcome、Focus/Leave、指针速度可选字段、滚轮与横向滚轮）、发现帧与 HMAC 校验；发送端辅助函数（重连退避、地址候选拆分、广播地址计算、`--seconds` 剩余时间计算、暂停/已聚焦时禁止再次进入接收端、指针速度滑块系数、Windows ballistics 曲线/缩放/余量/跨段平均与定点/归一化坐标换算）；接收端参数解析（默认值、命令行覆盖、非法/缺值参数）与帧/Point 解码容错。
 
-端到端可在同一台机器回环验证：
+`-Task all` 与 `-Task e2e` 会自动运行回环冒烟：`scripts/smoke.ps1` 在 `127.0.0.1` 的随机空闲端口起 `goagent --once` 与 `gosender --paused --seconds 2`，校验握手几何、空核心跳 Pong 应答、按 `--seconds` 有序退出以及接收端干净收尾。也可以手动回环验证：
 
 ```powershell
 goagent.exe --bind 127.0.0.1 --port 34570 --token <token>

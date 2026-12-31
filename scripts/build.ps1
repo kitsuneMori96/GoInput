@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Developer loop for GoInput (Blood workspace): check, test, lint and build.
+    Developer loop for GoInput (Blood workspace): check, test, lint, build and loopback smoke test.
 
 .DESCRIPTION
     Prepares the Blood/Clang/MSVC environment and runs the selected task from the workspace root.
@@ -13,18 +13,31 @@
               %ProgramFiles%\LLVM\bin
 
 .PARAMETER Task
-    all (default), check, test, lint, build.
+    all (default): check, test, lint, build, e2e smoke.
+    check: typecheck and ownership.
+    test:  unit tests (use -TestFilter to run a subset).
+    lint:  soundness, style and dead-code lints.
+    build: compile goagent.exe and gosender.exe into -OutDir.
+    e2e:   build, then run scripts/smoke.ps1 against the freshly built binaries.
+
+.PARAMETER TestFilter
+    Substring passed to `blood test -k` to run only matching tests.
+
+.PARAMETER OutDir
+    Output directory for built binaries (default: <repo>/build).
 
 .EXAMPLE
     pwsh -NoProfile -File scripts/build.ps1
-    pwsh -NoProfile -File scripts/build.ps1 -Task test
+    pwsh -NoProfile -File scripts/build.ps1 -Task test -TestFilter ballistics
+    pwsh -NoProfile -File scripts/build.ps1 -Task build -OutDir $env:TEMP\goinput-build
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('all', 'check', 'test', 'lint', 'build')]
+    [ValidateSet('all', 'check', 'test', 'lint', 'build', 'e2e')]
     [string]$Task = 'all',
     [string]$Blood = '',
-    [string]$OutDir = ''
+    [string]$OutDir = '',
+    [string]$TestFilter = ''
 )
 
 Set-StrictMode -Version Latest
@@ -101,14 +114,62 @@ function Invoke-Blood {
     if ($LASTEXITCODE -ne 0) { throw "blood $($Arguments[0]) failed with exit code $LASTEXITCODE" }
 }
 
-if ($Task -in @('all', 'check')) { Invoke-Blood -Arguments @('check') }
-if ($Task -in @('all', 'test')) { Invoke-Blood -Arguments @('test') }
-if ($Task -in @('all', 'lint')) {
-    $files = Get-ChildItem -LiteralPath $repoRoot -Recurse -Filter '*.blood' -File | Where-Object { $_.FullName -notmatch '[\\/]\.blood[\\/]' } | Sort-Object FullName | ForEach-Object { $_.FullName.Substring($repoRoot.Length + 1) }
-    Invoke-Blood -Arguments (@('lint') + $files)
+function Assert-NotRunning {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    try {
+        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        $stream.Dispose()
+    } catch {
+        throw "$Path is in use (stop the running process or pass -OutDir <dir>): $($_.Exception.Message)"
+    }
 }
-if ($Task -in @('all', 'build')) {
-    New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
-    Invoke-Blood -Arguments @('build', 'agent.main', '-o', (Join-Path $OutDir 'goagent.exe'))
-    Invoke-Blood -Arguments @('build', 'sender.main', '-o', (Join-Path $OutDir 'gosender.exe'))
+
+$steps = switch ($Task) {
+    'all' { @('check', 'test', 'lint', 'build', 'smoke') }
+    'e2e' { @('build', 'smoke') }
+    default { @($Task) }
 }
+
+$smokeScript = Join-Path $PSScriptRoot 'smoke.ps1'
+$timings = [System.Collections.Generic.List[string]]::new()
+foreach ($step in $steps) {
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    Write-Host "== $step =="
+    try {
+        switch ($step) {
+            'check' { Invoke-Blood -Arguments @('check') }
+            'test' {
+                $args = @('test')
+                if ($TestFilter) { $args += @('-k', $TestFilter) }
+                Invoke-Blood -Arguments $args
+            }
+            'lint' {
+                $files = Get-ChildItem -LiteralPath $repoRoot -Recurse -Filter '*.blood' -File |
+                    Where-Object { $_.FullName -notmatch '[\\/]\.blood[\\/]' } |
+                    Sort-Object FullName |
+                    ForEach-Object { $_.FullName.Substring($repoRoot.Length + 1) }
+                Invoke-Blood -Arguments (@('lint') + $files)
+            }
+            'build' {
+                New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+                $agentOut = Join-Path $OutDir 'goagent.exe'
+                $senderOut = Join-Path $OutDir 'gosender.exe'
+                Assert-NotRunning -Path $agentOut
+                Assert-NotRunning -Path $senderOut
+                Invoke-Blood -Arguments @('build', 'agent.main', '-o', $agentOut)
+                Invoke-Blood -Arguments @('build', 'sender.main', '-o', $senderOut)
+            }
+            'smoke' {
+                & $smokeScript -OutDir $OutDir
+            }
+        }
+    } catch {
+        Write-Host ("== {0} FAILED after {1:n1}s ==" -f $step, $watch.Elapsed.TotalSeconds)
+        throw
+    }
+    $elapsed = $watch.Elapsed.TotalSeconds
+    $timings.Add(("{0} {1:n1}s" -f $step, $elapsed))
+    Write-Host ("== {0} ok ({1:n1}s) ==" -f $step, $elapsed)
+}
+Write-Host ("done: {0} [{1}]" -f $Task, ($timings -join ', '))

@@ -1,0 +1,77 @@
+namespace agent
+
+test "agent options default to the environment token and defaults" {
+    let args: Vec<str> = ["goagent.exe"]
+    let opts = parse_options(args.view_of(), "env-token")
+    assert opts.bind == DEFAULT_BIND
+    assert opts.port == DEFAULT_PORT
+    assert opts.token == "env-token"
+    assert !opts.log
+    assert !opts.once
+}
+
+test "agent options parse flags and command-line token" {
+    let args: Vec<str> = [
+        "goagent.exe",
+        "--port", "4000",
+        "--bind", "127.0.0.1",
+        "--token", "cli-token",
+        "--log",
+        "--once",
+    ]
+    let opts = parse_options(args.view_of(), "env-token")
+    assert opts.bind == "127.0.0.1"
+    assert opts.port == 4000u16
+    assert opts.token == "cli-token"
+    assert opts.log
+    assert opts.once
+}
+
+test "agent options ignore unknown, invalid or incomplete flags" {
+    let invalid_port: Vec<str> = ["goagent.exe", "--port", "not-a-port", "--bogus", "--once"]
+    let a = parse_options(invalid_port.view_of(), "env-token")
+    assert a.port == DEFAULT_PORT
+    assert a.token == "env-token"
+    assert !a.log
+    assert a.once
+
+    let trailing_flag: Vec<str> = ["goagent.exe", "--port"]
+    let b = parse_options(trailing_flag.view_of(), "")
+    assert b.port == DEFAULT_PORT
+    assert b.bind == DEFAULT_BIND
+    assert b.token == ""
+}
+
+test "agent decoders reject malformed frames and points" {
+    let bad_input = match decode_input([1u8, 2u8, 3u8]) {
+        .None => true,
+        .Some(_) => false,
+    }
+    assert bad_input
+    let bad_point = match decode_point([1u8, 2u8]) {
+        .None => true,
+        .Some(_) => false,
+    }
+    assert bad_point
+
+    let events: Vec<protocol.Event> = [
+        protocol.mouse_abs_event(32768u16, 16384u16),
+        protocol.button_event(true, protocol.BUTTON_LEFT),
+    ]
+    let out = std.bytes.Bytes.new()
+    protocol.write_input(mut out, 5u32, events.view_of())
+    let payload = out.view_of()[protocol.HEADER_BYTES..out.len()]
+    let decoded = match decode_input(payload) {
+        .Some(e) => e,
+        .None => return,
+    }
+    assert decoded.len() == 2u64
+    assert decoded[0u64] == events[0u64]
+    assert decoded[1u64] == events[1u64]
+
+    let point_ok = match decode_point([100u8, 0u8, 0u8, 0u8]) {
+        .Some(p) => p.x == 100u16 && p.y == 0u16,
+        .None => false,
+    }
+    assert point_ok
+}

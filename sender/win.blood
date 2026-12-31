@@ -16,7 +16,7 @@ pub const CMD_HELP: u8 = 6u8
 
 /// A bottom-edge push may enter Go only from LOCAL while forwarding is not paused
 /// (pause/resume comes from the interactive sender console so UI tests on Go are undisturbed).
-pub fn can_enter_go(mode_is_go: bool, paused: bool) -> bool {
+priv fn can_enter_go(mode_is_go: bool, paused: bool) -> bool {
     !mode_is_go && !paused
 }
 

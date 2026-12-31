@@ -44,6 +44,7 @@ struct LinkState {
 
 /// User-controlled pause state (interactive console: Enter/pause/resume). Kept across reconnects
 /// so a UI test on Go stays protected even if the TCP session drops and comes back while paused.
+@derive(Copy)
 struct PauseState {
     paused: bool
 }

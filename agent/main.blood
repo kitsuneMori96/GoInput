@@ -269,14 +269,12 @@ fn bind_addr(bind: str, port: u16) -> Option<std.sys.SocketAddr> {
     }
 }
 
-fn parse_args() -> Options needs { std.sys.Env } {
-    let args = std.os.args()
+/// Parse command-line arguments plus the token from the environment. Pure so tests can cover
+/// flag handling without touching the process environment or global argv.
+fn parse_options(args: [str], env_token: str) -> Options {
     let port = DEFAULT_PORT
     let bind = DEFAULT_BIND
-    let token = match std.sys.Env.var("GOINPUT_TOKEN") {
-        .Some(t) => t,
-        .None => "",
-    }
+    let token = env_token.clone()
     let log = false
     let once = false
     let i = 0u64
@@ -302,6 +300,14 @@ fn parse_args() -> Options needs { std.sys.Env } {
         }
     }
     Options { bind, port, token, log, once }
+}
+
+fn parse_args() -> Options needs { std.sys.Env } {
+    let env_token = match std.sys.Env.var("GOINPUT_TOKEN") {
+        .Some(t) => t,
+        .None => "",
+    }
+    parse_options(std.os.args(), env_token)
 }
 
 fn run() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Clock, AgentWin, std.os.Libc } {
